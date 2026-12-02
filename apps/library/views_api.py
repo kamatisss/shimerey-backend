@@ -553,6 +553,9 @@ class ServiceBookingViewSet(viewsets.ModelViewSet):
     def list(self, request, *args, **kwargs):
         params = request.query_params
         qs = work_queues.filter_bookings(self.get_queryset(), params)
+        grouped = work_queues.sectioned_page(qs, params, 'bookings', lambda rows: self.get_serializer(rows, many=True).data)
+        if grouped is not None:   # the staff queue, under time headers
+            return Response(grouped)
         if not work_queues.wants_page(params):
             return Response(self.get_serializer(qs, many=True).data)
         rows, meta = work_queues.paginate(qs, params)
@@ -1863,6 +1866,9 @@ class OrderViewSet(viewsets.ReadOnlyModelViewSet):
         paymongo.expire_unpaid_online_orders()
         params = request.query_params
         qs = work_queues.filter_orders(self.get_queryset(), params)
+        grouped = work_queues.sectioned_page(qs, params, 'orders', lambda rows: self.get_serializer(rows, many=True).data)
+        if grouped is not None:   # the staff queue, under time headers
+            return Response(grouped)
         if not work_queues.wants_page(params):
             return Response(self.get_serializer(qs, many=True).data)
         rows, meta = work_queues.paginate(qs, params)

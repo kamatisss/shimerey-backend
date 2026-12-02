@@ -114,7 +114,7 @@ SAMPLE_LOOKS = {
     'Codiaeum variegatum':        ('none',   'variegated', 'upright',   'accent'),
     'Geranium':                   ('red',    'green',      'mounding',  'edging'),
     'Heliconia rostrata':         ('red',    'green',      'bold',      'accent'),
-    'Hibiscus':                   ('red',    'dark_green', 'mounding',  'filler'),
+    'Hibiscus':                   ('yellow', 'dark_green', 'mounding',  'filler'),   # its 3D model flowers yellow
     'Livistona palm':             ('none',   'green',      'palm',      'specimen'),
     'Peace Lily':                 ('white',  'dark_green', 'mounding',  'filler'),
     'Plumeria':                   ('white',  'green',      'spreading', 'specimen'),

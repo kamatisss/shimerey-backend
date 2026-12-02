@@ -12,7 +12,10 @@ import csv
 import datetime
 
 from django.db import transaction
-from django.db.models import Max, Q
+from functools import reduce
+from operator import or_
+
+from django.db.models import Case, Count, F, IntegerField, Max, Q, Value, When
 from django.http import StreamingHttpResponse
 from django.utils import timezone
 
@@ -378,3 +381,107 @@ def paginate(qs, params):
         page = 1
     rows = qs[(page - 1) * size: page * size]
     return rows, {'count': count, 'page': page, 'pages': pages, 'page_size': size}
+
+
+# ── Time sections ─────────────────────────────────────────────────────────────
+# A long queue reads by WHEN: the staff screens group each queue under headers (Overdue · Today · Tomorrow ·
+# This week · Later for visits ahead; Today · Yesterday · Last 7 days · Last 30 days · Older for history), each
+# with its count. Worked out here, on the business's local date, so the counts are right across pages. A section
+# the screen folds away ("Later · 33 · show") is left out of the query, so it never takes up a page.
+# Asked for with ?grouped=1 (the staff queues); every other caller gets the plain list as before.
+OPEN_BOOKING = ('Pending', 'Preparing', 'Installing', 'For Review')
+OVERDUE_FOLD = 5    # more overdue than this: their section starts folded (its red header stays), so today shows first
+
+
+def _ahead(field, today, past):
+    """Visits or work ahead: (past) · Today · Tomorrow · This week · Later, soonest first."""
+    d = lambda n: today + datetime.timedelta(days=n)   # noqa: E731
+    return [past,
+            ('today', 'Today', '', Q(**{field: today}), False),
+            ('tomorrow', 'Tomorrow', '', Q(**{field: d(1)}), False),
+            ('week', 'This week', '', Q(**{f'{field}__range': (d(2), d(7))}), False),
+            ('later', 'Later', '', Q(**{f'{field}__gt': d(7)}), False)]
+
+
+def _behind(field, today):
+    """History: Today · Yesterday · Last 7 days · Last 30 days · Older, newest first."""
+    d = lambda n: today - datetime.timedelta(days=n)   # noqa: E731
+    return [('today', 'Today', '', Q(**{field: today}), True),
+            ('yesterday', 'Yesterday', '', Q(**{field: d(1)}), True),
+            ('week', 'Last 7 days', '', Q(**{f'{field}__range': (d(7), d(2))}), True),
+            ('month', 'Last 30 days', '', Q(**{f'{field}__range': (d(30), d(8))}), True),
+            ('older', 'Older', '', Q(**{f'{field}__lt': d(30)}), True)]
+
+
+def booking_sections(queue, today):
+    """[(key, label, tone, Q, newest_first)] in the order the screen shows them."""
+    f = 'scheduled_date'
+    if queue == 'completed':   # (a cancelled visit can still be in the future)
+        return [('upcoming', 'Upcoming', '', Q(scheduled_date__gt=today), True)] + _behind(f, today)
+    if queue in ('awaiting', 'dispatch'):   # not confirmed, or confirmed with nobody sent: late is a problem
+        return _ahead(f, today, ('overdue', 'Overdue', 'red', Q(scheduled_date__lt=today), False))
+    if queue in ('active', 'review'):       # jobs that started on an earlier day are normal
+        return _ahead(f, today, ('earlier', 'Started earlier', '', Q(scheduled_date__lt=today), False))
+    # Every booking: open and late first, today and what's ahead, then the past (newest first)
+    return (_ahead(f, today, ('overdue', 'Overdue', 'red', Q(scheduled_date__lt=today, status__in=OPEN_BOOKING), False))
+            + [('past', 'Past visits', '', Q(scheduled_date__lt=today) & ~Q(status__in=OPEN_BOOKING), True)])
+
+
+def order_sections(queue, today):
+    """By when the order was placed: work queues oldest first (nothing waits forever), history newest first."""
+    f = 'created_at__date'
+    if queue == 'history':
+        return _behind(f, today)
+    d = lambda n: today - datetime.timedelta(days=n)   # noqa: E731
+    late = ('waiting', 'Waiting 2+ days', 'red') if queue in ('to_pack', 'needs_refund') else ('waiting', 'Earlier', '')
+    return [(*late, Q(**{f'{f}__lte': d(2)}), False),
+            ('yesterday', 'Yesterday', '', Q(**{f: d(1)}), False),
+            ('today', 'Today', '', Q(**{f: today}), False)]
+
+
+FOLDED = {'later', 'older', 'past', 'upcoming'}   # start folded; the screen can open them
+
+
+def with_sections(qs, sections, params, date_field):
+    """The queue split into time sections. Returns (qs: only the open sections, in section order, each row
+    annotated with _sec = its section's index; meta: [{key, label, tone, count, open}])."""
+    counts = qs.order_by().aggregate(**{f's{i}': Count('pk', filter=sec[3], distinct=True) for i, sec in enumerate(sections)})
+    keys = [sec[0] for sec in sections]
+    asked = params.get('show')
+    if asked is not None:   # the screen's own choice: the sections it has open (may be none)
+        shown = {k for k in asked.split(',') if k in keys}
+    else:
+        shown = {k for i, k in enumerate(keys) if k not in FOLDED
+                 and not (k == 'overdue' and counts[f's{i}'] > OVERDUE_FOLD)}
+    meta = [{'key': k, 'label': lbl, 'tone': tone, 'count': counts[f's{i}'], 'open': k in shown}
+            for i, (k, lbl, tone, _, _) in enumerate(sections)]
+    picked = [sec[3] for sec in sections if sec[0] in shown]
+    if not picked:
+        return qs.none(), meta
+    qs = qs.filter(reduce(or_, picked)).annotate(_sec=Case(
+        *[When(sec[3], then=Value(i)) for i, sec in enumerate(sections)], default=Value(len(sections)),
+        output_field=IntegerField()))
+    # In section order; inside a section soonest / oldest first, or newest first for history
+    up = [i for i, sec in enumerate(sections) if not sec[4]]
+    qs = qs.annotate(_up=Case(When(_sec__in=up, then=F(date_field))), _down=Case(When(~Q(_sec__in=up), then=F(date_field))))
+    return qs.order_by('_sec', F('_up').asc(nulls_last=True), F('_down').desc(nulls_last=True), 'id'), meta
+
+
+def sectioned_page(qs, params, kind, serialize):
+    """One page of a staff queue grouped by time (?grouped=1), or None when the screen didn't ask for it."""
+    if params.get('grouped') != '1' or not wants_page(params):
+        return None
+    today = timezone.localdate()
+    queue = params.get('queue')
+    if kind == 'bookings':
+        sections, field = booking_sections(queue, today), 'scheduled_date'
+    else:
+        sections, field = order_sections(queue, today), 'created_at'
+    qs, meta = with_sections(qs, sections, params, field)
+    rows, page = paginate(qs, params)
+    rows = list(rows)
+    data = serialize(rows)
+    keys = [sec[0] for sec in sections]
+    for row, item in zip(rows, data):
+        item['section'] = keys[row._sec] if getattr(row, '_sec', None) is not None and row._sec < len(keys) else None
+    return {**page, 'sections': meta, 'results': data}

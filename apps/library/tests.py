@@ -1517,6 +1517,29 @@ class IncomeAnalyticsTests(APITestCase):
         self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {RefreshToken.for_user(self.customer).access_token}')
         self.assertEqual(self.client.get(self.url).status_code, status.HTTP_403_FORBIDDEN)
 
+    def test_top_customers_are_who_paid_most_in_the_range(self):
+        # The dashboard's "Top customers": the Reports "Money in" rows, after refunds, grouped by name
+        from django.utils import timezone
+        from apps.library.models import Order, ProjectPayment, ProjectTracker
+        now = timezone.now()
+        self.customer.first_name, self.customer.last_name = 'Liza', 'Bautista'
+        self.customer.save()
+        tracker = ProjectTracker.objects.get(total_price=12000)
+        ProjectPayment.objects.create(project=tracker, amount=9000, method='cash', paid_at=now)          # 1 project
+        shop = dict(user=None, customer_email='a@example.com', customer_address='Addr')
+        Order.objects.create(customer_name='Ana Cruz', total_price=2000, payment_method='cod', status='Delivered',
+                             delivered_at=now, **shop)
+        Order.objects.create(customer_name='ana cruz ', total_price=500, payment_method='online', status='Paid',
+                             payment_status='Paid', paid_at=now, **shop)                               # same person
+        Order.objects.create(customer_name='Ben Reyes', total_price=3000, payment_method='online', status='Cancelled',
+                             payment_status='Refunded', paid_at=now, refunded_at=now, **shop)         # paid, then refunded
+        Order.objects.create(customer_name='Old Timer', total_price=99000, payment_method='cod', status='Delivered',
+                             delivered_at=now - timedelta(days=60), **shop)                           # outside 30 days
+        top = self._get(range='30d').data['top_customers']
+        self.assertEqual([(c['name'], c['amount'], c['projects'], c['orders']) for c in top],
+                         [('Liza Bautista', 9000.0, 1, 0), ('Ana Cruz', 2500.0, 0, 2)])
+        self.assertIn('Old Timer', [c['name'] for c in self._get(range='12m').data['top_customers']])
+
     def test_invalid_range(self):
         self.assertEqual(self._get(range='5y').status_code, status.HTTP_400_BAD_REQUEST)
 
@@ -2586,6 +2609,80 @@ class StaffWorkQueueTests(APITestCase):
 
 
 @override_settings(MEDIA_ROOT=TEMP_MEDIA)
+class QueueSectionsTests(APITestCase):
+    """The staff queues grouped by when (work_queues.with_sections, ?grouped=1): today first, late work under a red
+    header (folded when there's a lot of it), history newest first with the old part folded; right across pages."""
+
+    setUp = StaffWorkQueueTests.setUp
+    _as = StaffWorkQueueTests._as
+    _order = StaffWorkQueueTests._order
+
+    def _booking(self, days, status='Pending'):
+        from django.utils import timezone
+        from apps.library.models import ServiceBooking
+        return ServiceBooking.objects.create(user=self.customer, service_type='maintenance', status=status,
+                                             scheduled_date=timezone.localdate() + __import__('datetime').timedelta(days=days),
+                                             service_address='Lucena')
+
+    def _get(self, url, **params):
+        r = self.client.get(url, {'page': 1, 'page_size': 25, 'grouped': 1, **params})
+        self.assertEqual(r.status_code, 200, r.data)
+        return r.data
+
+    def test_bookings_to_confirm_show_today_first_and_fold_a_pile_of_overdue(self):
+        late = [self._booking(-d) for d in range(1, 7)]     # 6 overdue: more than OVERDUE_FOLD (5)
+        today, tomorrow, soon, later = self._booking(0), self._booking(1), self._booking(4), self._booking(20)
+        d = self._get('/api/bookings/', queue='awaiting')
+        self.assertEqual([(s['key'], s['count'], s['open']) for s in d['sections']], [
+            ('overdue', 6, False), ('today', 1, True), ('tomorrow', 1, True), ('week', 1, True), ('later', 1, False)])
+        self.assertEqual(d['sections'][0]['tone'], 'red')
+        self.assertEqual([(b['id'], b['section']) for b in d['results']],
+                         [(today.id, 'today'), (tomorrow.id, 'tomorrow'), (soon.id, 'week')])
+        self.assertEqual(d['count'], 3)                       # the folded sections aren't fetched
+        # Opening the overdue section: soonest first inside it (the longest overdue on top)
+        d = self._get('/api/bookings/', queue='awaiting', show='overdue,today')
+        self.assertEqual([b['id'] for b in d['results']], [b.id for b in reversed(late)] + [today.id])
+        self.assertEqual(self._get('/api/bookings/', queue='awaiting', show='none')['results'], [])
+        # A few overdue stay open (nothing hides them)
+        for b in late[:3]:
+            b.delete()
+        self.assertTrue(self._get('/api/bookings/', queue='awaiting')['sections'][0]['open'])
+        # Without ?grouped the list is exactly as before
+        plain = self.client.get('/api/bookings/', {'page': 1, 'queue': 'awaiting'}).data
+        self.assertNotIn('sections', plain)
+        self.assertNotIn('section', plain['results'][0])
+
+    def test_all_bookings_are_centred_on_today_and_finished_work_reads_newest_first(self):
+        old_done = self._booking(-40, 'Finished')
+        last_week = self._booking(-3, 'Finished')
+        late = self._booking(-2, 'Preparing')                 # open and past: overdue
+        today, ahead = self._booking(0, 'Preparing'), self._booking(3, 'Pending')
+        d = self._get('/api/bookings/', show='overdue,today,week,past')
+        self.assertEqual([b['id'] for b in d['results']], [late.id, today.id, ahead.id, last_week.id, old_done.id])
+        self.assertEqual([b['section'] for b in d['results']], ['overdue', 'today', 'week', 'past', 'past'])
+        done = self._get('/api/bookings/', queue='completed')
+        self.assertEqual({s['key']: (s['count'], s['open']) for s in done['sections']}['older'], (1, False))
+        self.assertEqual([b['id'] for b in done['results']], [last_week.id])
+
+    def test_orders_to_pack_oldest_first_under_waiting_and_history_folds_the_old(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from apps.library.models import Order
+        now = timezone.now()
+        old, newer = self._order(), self._order()
+        Order.objects.filter(pk=old.pk).update(created_at=now - timedelta(days=3))
+        d = self._get('/api/orders/', queue='to_pack')
+        self.assertEqual([(s['key'], s['count'], s['tone']) for s in d['sections']],
+                         [('waiting', 1, 'red'), ('yesterday', 0, ''), ('today', 1, '')])
+        self.assertEqual([(o['id'], o['section']) for o in d['results']], [(old.id, 'waiting'), (newer.id, 'today')])
+        gone = self._order(status='Delivered', payment_status='Paid')
+        Order.objects.filter(pk=gone.pk).update(created_at=now - timedelta(days=90))
+        recent = self._order(status='Delivered', payment_status='Paid')
+        h = self._get('/api/orders/', queue='history')
+        self.assertEqual({s['key']: (s['count'], s['open']) for s in h['sections']}['older'], (1, False))
+        self.assertEqual([o['id'] for o in h['results']], [recent.id])
+
+
 class InventoryUploadTests(APITestCase):
     """Product photos uploaded from the Inventory page; 3D models are picked from the bundled catalog by name."""
 
@@ -3686,6 +3783,33 @@ class InventoryStockTests(APITestCase):
         back = StockMovement.objects.get(item=self.item, reason='released')
         self.assertEqual((back.change, back.quantity_after), (3, 10))
         self.assertEqual(Order.objects.get(pk=r.data['order_id']).status, 'Cancelled')
+
+    def test_the_office_hears_when_stock_runs_low_or_out(self):
+        from apps.library.models import Notification
+        bell = lambda kind: list(Notification.objects.filter(user=self.office, kind=kind).values_list('count', 'message', 'link'))   # noqa: E731
+        self._as(self.office)
+        self._adjust('damaged', 4)                                    # 10 → 6: still above its alert level (5)
+        self.assertEqual(bell('stock_low'), [])
+        self._as(self.customer)                                       # a sale takes it to 5: the alert
+        r = self.client.post('/api/checkout/', {
+            'customer_name': 'Cust', 'customer_email': 'c@example.com', 'address': QUEZON_ADDRESS,
+            'customer_phone': '09171234567', 'payment_method': 'cod', 'items': [{'id': self.item.id, 'quantity': 1}]}, format='json')
+        self.assertEqual(r.status_code, 201, r.data)
+        [(count, message, link)] = bell('stock_low')
+        self.assertEqual((count, link), (1, '/inventory?stock=low'))
+        self.assertIn('Fern is low on stock: 5 left (your alert level is 5)', message)
+        self.assertFalse(Notification.objects.filter(user=self.customer, kind__startswith='stock').exists())   # office only
+        self._as(self.office)
+        self._adjust('damaged', 1)                                    # 5 → 4: already low, no second alert
+        self.assertEqual([c for c, _, _ in bell('stock_low')], [1])
+        self._adjust('count', 0)                                      # 4 → 0: out of stock
+        [(count, message, link)] = bell('stock_out')
+        self.assertEqual((count, link), (1, '/inventory?stock=out'))
+        self.assertIn('Fern is out of stock', message)
+        self._adjust('restock', 20)                                   # back up: a later drop alerts again
+        self._adjust('count', 3)
+        self.assertEqual([c for c, _, _ in bell('stock_low')], [2])   # grouped with the unread one: "2 items are low"
+        self.assertIn('2 items are low on stock', bell('stock_low')[0][1])
 
     def test_archive_instead_of_delete(self):
         from apps.library.models import InventoryItem
@@ -6635,6 +6759,29 @@ class PoolTests(APITestCase):
         deck = E.pool_deck_box(site.rules.pools[0], 10, 12)
         off = light.spacing / 2 + 0.1
         self.assertTrue(any(abs(z - (deck[2] - off)) < 1e-6 and deck[0] <= x <= deck[1] for x, z in spots), spots)
+
+    def test_the_pool_is_framed_and_the_house_side_left_open(self):
+        from apps.library import layout_engine as E, site_survey as S
+        specs = self._specs()
+        survey = {'items': [self.pool]}   # water 3..7 × 4..8, deck 1.2: deck 1.8..8.2 × 2.8..9.2 in a 10 × 12 yard
+        rules = S.rules(S.parse(survey, 10, 12), 10, 12)
+        site = E.Site(10, 12, rules=rules)
+        self.assertEqual(E.max_beds_share(site), E.POOL_GARDEN_MAX_BEDS)
+        self.assertEqual(E.max_beds_share(E.Site(10, 12)), E.LAWN_GARDEN_MAX_BEDS)
+        fern = specs['2']
+        self.assertTrue(site.by_pool(fern, 5, 2.0))      # behind the deck: the frame's bed
+        self.assertTrue(site.by_pool(fern, 1.0, 6))      # beside it
+        self.assertFalse(site.by_pool(fern, 5, 10.5))    # between the deck and the house: kept open
+        r = self.client.post(self.url, {**self.valid, 'preferred_plant_ids': [], 'site_survey': survey}, format='json')
+        self.assertEqual(r.status_code, 200, r.data)
+        for d in r.data['designs']:
+            planted = [p for p in d['plants'] if not p.get('is_existing')]
+            framing = [p for p in planted if site.by_pool(specs[str(p['plant_id'])], p['x'], p['z'])]
+            self.assertGreaterEqual(len(framing), 2, d['design_name'])
+            self.assertTrue(any('Framed your pool' in n for n in d['adjustments']), (d['design_name'], d['adjustments']))
+            for p in planted:   # nothing that blocks the house's view of the water (low edging is fine)
+                if specs[str(p['plant_id'])].layer != 'low':
+                    self.assertFalse(1.8 <= p['x'] <= 8.2 and p['z'] > 9.2, (d['design_name'], p))
 
     def test_a_shared_design_shows_the_pool(self):
         from apps.library import share

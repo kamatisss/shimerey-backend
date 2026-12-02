@@ -145,6 +145,30 @@ def _collected(start, end, granularity=None):
     return totals, buckets
 
 
+TOP_CUSTOMERS = 5
+
+
+def top_customers(start, end, limit=TOP_CUSTOMERS):
+    """Who paid the most start..end (local days), net of refunds, from the same rows as the Reports "Money in"
+    report (so the two screens agree): [{name, amount, projects, orders}], biggest first. Customers are told
+    apart by the name on the payment (shop orders keep the name typed at checkout, so a guest counts too)."""
+    from .reports import money_transactions   # reports imports this module
+    people = {}
+    for r in money_transactions(start, end):
+        name = (r['customer'] or '').strip()
+        if not name:
+            continue
+        p = people.setdefault(name.casefold(), {'name': name, 'amount': Decimal('0'), 'projects': set(), 'orders': set()})
+        if sum(ch.isupper() for ch in name) > sum(ch.isupper() for ch in p['name']):
+            p['name'] = name   # shown as the best-written spelling ('Ana Cruz', not 'ana cruz')
+        p['amount'] += Decimal(r['amount'])   # refunds are already negative
+        if r['channel'] != 'refund':
+            (p['projects'] if r['channel'] in LANDSCAPE_CHANNELS else p['orders']).add(r['reference'])
+    ranked = sorted((p for p in people.values() if p['amount'] > 0), key=lambda p: (-p['amount'], p['name']))[:limit]
+    return [{'name': p['name'], 'amount': _money(p['amount']), 'projects': len(p['projects']), 'orders': len(p['orders'])}
+            for p in ranked]
+
+
 def owed_now():
     """Project balances right now, cancelled bookings excluded (the Balances report's rule)."""
     from django.db.models import Sum
@@ -352,6 +376,7 @@ def income_analytics(request):
         'landscape_by_service': ranked(by_service, lambda k: SERVICE_LABELS.get(k, k)),
         'ecommerce_by_category': ranked(by_category, lambda k: CATEGORY_LABELS.get(k, 'Other')),
         'top_products': ranked(by_product, lambda k: k)[:5],
+        'top_customers': top_customers(start, today),
         'payment_methods': ranked(by_payment, lambda k: dict(Order.PAYMENT_METHOD_CHOICES).get(k, k)),
         'satisfaction': {
             'landscape': {'avg': round(service_reviews['avg'], 2) if service_reviews['avg'] else None,

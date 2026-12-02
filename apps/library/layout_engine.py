@@ -101,6 +101,12 @@ POOL_PALM_GAP = 1.0          # m a palm keeps back: a clean crown, a tight root 
 PUMP_PAD = 1.0               # m: the square pad under the pump and the filter tank
 PUMP_ACCESS = 0.6            # m kept open on the service side: room to kneel at the valves and lift the filter lid
 PUMP_AIR = 0.3               # m between the pad and the screen's leaves: air for the motor, hands for the fittings
+# Planting that frames the pool (plant_poolside): a layered bed against the deck on its three sides away from the
+# house — palms at the far corners, a mid row, a low edging row at the deck — the house side left open (the view to
+# the water and the walk to it). The band it stands in is a bed even where the plan has lawn (Site.by_pool).
+POOLSIDE_GAP = 0.15          # m between the deck's edge and the edging row's leaves
+POOLSIDE_REACH = 2.6         # m from the deck: how deep that bed may be
+POOLSIDE_MIN_ROOM = 0.8      # m: a deck closer than this to the lot's edge gets no planting on that side
 WALK_EDGE = 0.4              # m: a plant's centre stays this far off that path (less for small plants)
 
 
@@ -384,6 +390,17 @@ class Site:
         reach = PUMP_AIR + spec.spacing / 2 + 0.4
         return spec.is_plant and any(-_rect_depth(x, z, x0, x1, z0, z1) <= reach for x0, z0, x1, z1, _ in self.rules.pumps)
 
+    def by_pool(self, spec, x, z):
+        """In the bed that frames a pool (plant_poolside): within POOLSIDE_REACH of its deck, on the sides away from
+        the house (not between the deck and the house: that stays open)."""
+        if not spec.is_plant:
+            return False
+        for pool in self.rules.pools:
+            x0, x1, z0, z1 = pool_deck_box(pool, self.width, self.length)
+            if z <= z1 + 1e-9 and -_rect_depth(x, z, x0, x1, z0, z1) <= POOLSIDE_REACH:
+                return True
+        return False
+
     def blocks_view(self, spec, x, z):
         """Only low plants where the customer wants to keep a view."""
         if not spec.is_plant or spec.layer == 'low':
@@ -601,6 +618,14 @@ LAWN_GARDEN = 'lawn_garden'
 # A lawn garden keeps the lawn the main thing: its beds (round the plants, plant_beds.py) take at most this share of
 # the yard (landscapers keep about two-thirds open). garden_ai and pricing.yard_capacity both hold to it.
 LAWN_GARDEN_MAX_BEDS = 0.4
+# …except round a pool: a pool garden is planted fuller (its deck is the open space, the beds frame the water), so
+# its beds may take this share of the yard — lawn and deck still keep half of it open
+POOL_GARDEN_MAX_BEDS = 0.5
+
+
+def max_beds_share(site):
+    """The share of the yard a lawn garden's beds may take on this site."""
+    return POOL_GARDEN_MAX_BEDS if site.rules.pools else LAWN_GARDEN_MAX_BEDS
 FULLER_CORNER = 2.0   # m: the soft rectangle's corner radius (at most FULLER_CORNER_SHARE of its shorter side)
 FULLER_CORNER_SHARE = 0.3
 
@@ -886,7 +911,7 @@ class Layout:
             return False
         if self.plan.on_walk(spec, x, z) or too_far_forward(spec, self.site, z, self.plan):
             return False
-        if self.plan.blocks(spec, x, z) and not self.site.by_pump(spec, x, z):
+        if self.plan.blocks(spec, x, z) and not (self.site.by_pump(spec, x, z) or self.site.by_pool(spec, x, z)):
             return False
         if self.site.near_house(spec, x, z) or self.site.blocks_view(spec, x, z) or self.site.near_pool(spec, x, z):
             return False
@@ -2073,6 +2098,84 @@ def plant_pump_screens(layout, specs, plant_budget, preferred, rng):
     return notes
 
 
+def _poolside_species(specs, layer, preferred, layout):
+    """One plant for a row round the pool: clean beside a pool ('ok', else not marked 'keep_away'), in stock; the
+    customer's picks first; then the plant meant for that row (a palm at the corners, a structure or filler plant in
+    the mid row, an edging plant at the deck), then the most compact (more of them, a fuller bed)."""
+    pool = [s for s in specs if s.is_plant and s.layer == layer and s.near_pool != 'keep_away' and layout.has_stock(s)
+            and not s.is_invasive]
+    if not pool:
+        return None
+    role = {'tall': lambda s: s.form == 'palm', 'mid': lambda s: s.role in ('structure', 'filler', 'accent'),
+            'low': lambda s: s.role == 'edging'}[layer]
+    return min(pool, key=lambda s: (s.id not in preferred, s.near_pool != 'ok', not role(s), s.spacing, s.id))
+
+
+def plant_poolside(layout, specs, plant_budget, preferred, rng, style):
+    """Frame each pool the way a landscaper plants a pool garden: on the deck's sides away from the house (where
+    there is room), a low edging row along the deck, a mid row behind it and palms at the far corners — the house
+    side left open for the view to the water and the walk to it. Lush plants every row, Symmetrical too (its rows
+    run evenly along the deck), Minimalist only the palms and the mid row behind the pool. Pool-safe plants only
+    (_poolside_species); Site.near_pool still keeps every plant its distance from the water. Returns notes."""
+    site, notes = layout.site, []
+    W, L = site.width, site.length
+    for pool in site.rules.pools:
+        x0, x1, z0, z1 = pool_deck_box(pool, W, L)
+        sides = [s for s, room in (('back', z0), ('left', x0), ('right', W - x1)) if room >= POOLSIDE_MIN_ROOM]
+        if not sides:
+            continue
+        tall, mid, low = (_poolside_species(specs, layer, preferred, layout) for layer in ('tall', 'mid', 'low'))
+        lean = style == 'Minimalist'
+        before = len(layout.plants)
+
+        def plant(spec, x, z, reach):
+            if (spec is None or layout.full() or not layout.has_stock(spec) or not layout.room_for(1)
+                    or layout.cost() + spec.price > plant_budget):
+                return
+            spot = layout.find_spot(spec, x, z, max_radius=reach, rng=rng)
+            if spot:
+                layout.add(spec, *spot, rng.uniform(0, 360))
+
+        def row(spec, side, depth, upto=1.0):
+            """Plants spaced along a side of the deck, `depth` m out from its edge; `upto`: how much of a side
+            runs from the far end towards the house."""
+            if spec is None:
+                return
+            if side == 'back':
+                a, b = x0, x1
+                at = lambda t: (t, z0 - depth)          # noqa: E731
+            else:
+                a, b = z0, z0 + (z1 - z0) * upto
+                at = (lambda t: (x0 - depth, t)) if side == 'left' else (lambda t: (x1 + depth, t))   # noqa: E731
+            n = max(1, int((b - a) // spec.spacing))
+            for k in range(n):
+                plant(spec, *at(a + (b - a) * (k + 0.5) / n), spec.spacing * 0.3)
+
+        # Biggest first, so the small ones fill round them: palms at the far corners…
+        if tall and 'back' in sides:
+            r = tall.spacing / 2
+            for cx, ok in ((x0 - r * 0.5, 'left' in sides), (x1 + r * 0.5, 'right' in sides)):
+                if ok or lean:
+                    plant(tall, cx, z0 - r * 0.5, tall.spacing * 0.6)
+        # …a mid row behind the edging (the sides only on their far two-thirds: lower towards the house)…
+        d_low = POOLSIDE_GAP + (low.spacing / 2 if low else 0.0)
+        d_mid = d_low + ((low.spacing / 2 if low else 0.0) + (mid.spacing / 2 if mid else 0.0))
+        if lean:
+            if 'back' in sides:
+                row(mid, 'back', POOLSIDE_GAP + (mid.spacing / 2 if mid else 0.0))
+        else:
+            for side in sides:
+                row(mid, side, d_mid, 1.0 if side == 'back' else 0.67)
+            # …and the edging along the deck, full length
+            for side in sides:
+                row(low, side, d_low)
+        placed = len(layout.plants) - before
+        if placed:
+            notes.append(f'Framed your pool with {placed} pool-friendly plants on its far side{"s" if len(sides) > 1 else ""}, '
+                         'keeping the house side open for the view to the water.')
+    return notes
+
+
 def generate(style, specs, site, plant_budget, preferred_ids=(), seed=0, features=(), max_plants=MAX_PLANTS,
              quantities=None, layout='normal'):
     """A complete layout for one style. Returns {design_name, reasoning, plants, feature_notes}.
@@ -2108,6 +2211,8 @@ def generate(style, specs, site, plant_budget, preferred_ids=(), seed=0, feature
         feature_notes += plant_screens(layout, rest, plant_budget, preferred, rng)
     if rest and plant_budget > 0 and site.rules.pumps:
         feature_notes += plant_pump_screens(layout, rest, plant_budget, preferred, rng)
+    if rest and plant_budget > 0 and site.rules.pools:
+        feature_notes += plant_poolside(layout, rest, plant_budget, preferred, rng, style)
     if any(s.is_plant for s in rest) and plant_budget > 0:
         # Their tall picks first (the back of the garden has room for only so many trees: theirs come first)
         tall_notes = ensure_picks(layout, [s for s in rest if s.is_plant and s.layer == 'tall'], preferred,
@@ -2403,6 +2508,8 @@ def repair(plants, specs, site, plant_budget, preferred_ids=(), seed=0, features
         feature_notes += plant_screens(layout, specs, plant_budget, {str(p) for p in preferred_ids}, rng)
     if site.rules.pumps:
         feature_notes += plant_pump_screens(layout, specs, plant_budget, {str(p) for p in preferred_ids}, rng)
+    if site.rules.pools:
+        feature_notes += plant_poolside(layout, specs, plant_budget, {str(p) for p in preferred_ids}, rng, style)
     moved = removed = swapped = to_beds = 0
     far = max(site.width, site.length)
     swapped_names = set()
@@ -2497,7 +2604,8 @@ def check(plants, specs, site, plant_budget, plan=None):
             problems.append(f'{spec.name} in keep-clear zone')
         if on_path(path, spec, p['x'], p['z']):
             problems.append(f'{spec.name} on the walkway to the seating')
-        if plan.on_walk(spec, p['x'], p['z']) or (plan.blocks(spec, p['x'], p['z']) and not site.by_pump(spec, p['x'], p['z'])):
+        if plan.on_walk(spec, p['x'], p['z']) or (plan.blocks(spec, p['x'], p['z']) and not (
+                site.by_pump(spec, p['x'], p['z']) or site.by_pool(spec, p['x'], p['z']))):
             problems.append(f'{spec.name} on the open lawn or a path')
         if site.near_house(spec, p['x'], p['z']):
             problems.append(f'{spec.name} too close to the house')
@@ -2569,7 +2677,7 @@ def review(plants, specs, site, plan=None):
         if plan.on_walk(spec, x, z):
             add('path', i, 'On the path from your gate or door',
                 f'{spec.name} is on the path from your gate or door. It is kept clear for walking.')
-        elif plan.blocks(spec, x, z) and not site.by_pump(spec, x, z):
+        elif plan.blocks(spec, x, z) and not (site.by_pump(spec, x, z) or site.by_pool(spec, x, z)):
             add('lawn', i, 'On the open lawn',
                 f'{spec.name} is on the open lawn. The lawn is kept clear for walking and sitting, '
                 'with the planting in the beds around it.')

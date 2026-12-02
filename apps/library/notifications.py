@@ -16,6 +16,8 @@ work queues stay the to-do list; this is the tap on the shoulder.
     job_review         crew submitted a job for sign-off
     job_problem        crew reported a problem on a job (customer not home, rain, missing materials…)
     delivery_problem   crew reported a delivery problem
+    stock_low          a sale, damage or stock count took an item down to its low-stock level      (grouped)
+    stock_out          …or out of stock (customers can't order it, the AI Designer leaves it out)  (grouped)
   Field crew (in-app, by email and as a phone push, since they are out in the field)
     job_assigned, job_unassigned, job_rescheduled, job_sent_back, job_cancelled
     delivery_assigned, delivery_unassigned, cash_received (in-app only: the office counted their COD cash)
@@ -207,6 +209,23 @@ def order_new(order):
             link_one=lambda u: _office_link(u, order_office_path(order.id)),
             link_many=lambda u: _office_link(u, order_office_path()),
         )
+
+
+def stock_low(item, out=False):
+    """An item's stock just fell to its low-stock level, or ran out (inventory.warn_if_low: once each time it
+    crosses the line, not on every sale after). Grouped, so a busy day of sales is one line."""
+    if out:
+        kind, path = 'stock_out', '/inventory?stock=out'
+        one = (f'{item.name} is out of stock: customers can no longer order it and the AI Designer leaves it out. '
+               'Restock it.')
+        many = lambda n: f'{n} items ran out of stock. Latest: {item.name}. Restock them.'   # noqa: E731
+    else:
+        kind, path = 'stock_low', '/inventory?stock=low'
+        one = (f'{item.name} is low on stock: {item.stock_quantity} left (your alert level is {item.reorder_level}). '
+               'Restock it soon.')
+        many = lambda n: f'{n} items are low on stock. Latest: {item.name} ({item.stock_quantity} left).'   # noqa: E731
+    with transaction.atomic():
+        notify_grouped(list(office_users()), kind, one=one, many=many, link_one=path, link_many=path)
 
 
 def order_withdrawn(order):

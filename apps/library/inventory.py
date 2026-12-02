@@ -15,6 +15,7 @@ from django.db import transaction
 from django.db.models import F, Q, TextField
 from django.db.models.functions import Cast
 
+from . import notifications
 from .models import InventoryItem, StockMovement
 
 STAFF_REASONS = ('restock', 'damaged', 'count')
@@ -29,6 +30,21 @@ def record(item, change, reason, user=None, note=''):
     """Log a change that was already applied to `item` (its stock_quantity is the new total)."""
     StockMovement.objects.create(item=item, change=change, quantity_after=item.stock_quantity,
                                  reason=reason, user=user, note=note[:200])
+    warn_if_low(item, change)
+
+
+def warn_if_low(item, change):
+    """Tell the office (the bell) when this change took the item down to its low-stock level, or out of stock: once
+    each time it crosses the line, so the sales after it don't repeat the alert, and a restock starts it afresh.
+    Every stock decrease passes here (record: sales; adjust: damage and stock counts); edits can't change stock."""
+    if change >= 0 or not item.is_active:
+        return
+    after = item.stock_quantity
+    before = after - change
+    if after <= 0 < before:
+        notifications.stock_low(item, out=True)
+    elif after <= item.reorder_level < before:
+        notifications.stock_low(item)
 
 
 def adjust(item_id, reason, quantity, user, note=''):
@@ -61,6 +77,7 @@ def adjust(item_id, reason, quantity, user, note=''):
         item.refresh_from_db(fields=['stock_quantity'])
         movement = StockMovement.objects.create(item=item, change=change, quantity_after=item.stock_quantity,
                                                 reason=reason, user=user, note=str(note or '').strip()[:200])
+        warn_if_low(item, change)
     return movement
 
 

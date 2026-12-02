@@ -890,7 +890,7 @@ class GenerateLayoutsView(APIView):
 
         # 3b. Every design is a lawn garden (2026-12-01, the user's call: no groundcover, no lawn shapes): lawn over
         # the whole yard and each plant or group in its own mulched bed (plant_beds.py). The plants are placed as in
-        # one of the style's bed layouts: of those whose beds stay within engine.LAWN_GARDEN_MAX_BEDS of the yard
+        # one of the style's bed layouts: of those whose beds stay within engine.max_beds_share of the yard (more round a pool)
         # (a bigger budget buys bigger plants, 4a, not more mulch), the
         # fullest planting, and among plantings within LAYOUT_SPEND_SLACK of it the one with the smallest beds (a
         # small budget's plants stand in groups along the back and the house instead of dotted over the lawn).
@@ -917,7 +917,7 @@ class GenerateLayoutsView(APIView):
             if best['plan'].lawn:
                 tried_all = [best] + [candidate(style, f'{engine.LAWN_GARDEN}/{layout}')
                                       for layout in engine.layouts_for(style, site)[1:]]
-                fits = ([c for c in tried_all if c['beds'] <= engine.LAWN_GARDEN_MAX_BEDS * area]
+                fits = ([c for c in tried_all if c['beds'] <= engine.max_beds_share(site) * area]
                         or [min(tried_all, key=lambda c: c['beds'])])
                 top = max(c['spent'] for c in fits)
                 best = min((c for c in fits if c['spent'] >= top * (1 - LAYOUT_SPEND_SLACK)), key=lambda c: c['beds'])
