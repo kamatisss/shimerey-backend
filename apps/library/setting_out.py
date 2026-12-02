@@ -10,7 +10,11 @@ numbers as the work order's bill of materials), n counts that type's items from 
 then left to right. Each item has two measurements:
   from_house  straight out from the house side of the lot
   from_side   across from the nearer side boundary (side = 'left' | 'right')
-Items already on site (AI "keep" markers) are listed as E1, E2… so nobody digs them out.
+Items already on site (AI "keep" markers, and a pool or pool pump the customer marked on their yard) are listed
+as E1, E2… so nobody digs them out. A pool is measured to its water's edge nearest the house (and across to the
+nearer side), a pump to the middle of its pad; both also carry `area` so the plans draw them to scale:
+  {'kind': 'pool', x0, z0, x1, z1, shape, deck} the water's box, 'rect' or 'round', and the deck round it
+  {'kind': 'pump', x0, z0, x1, z1}               the pump's pad (the side towards the pool is kept open)
 
 Used by the work order PDF (plan + table) and the crew's Plan view (booking design_details.setting_out).
 """
@@ -18,6 +22,7 @@ from .design_items import lot_items
 from .models import InventoryItem
 
 ROUND_TO = 0.05   # metres: what a crew can set out with a tape
+PUMP_PAD = 1.0    # m: layout_engine.PUMP_PAD
 
 
 def _m(value):
@@ -88,11 +93,44 @@ def setting_out(design):
         for n, spot in enumerate(spots, 1):
             rows.append({'label': f'{no}.{n}', 'no': no, 'plant_id': pid, 'name': name, 'category': category,
                          'existing': False, **spot})
+    existing += _site_features(dims, width, length, where)
     existing.sort(key=lambda s: (s['from_house'], s['x']))
     for n, spot in enumerate(existing, 1):
-        rows.append({'label': f'E{n}', 'no': None, 'plant_id': '', 'name': 'Already on site: keep',
+        rows.append({'label': f'E{n}', 'no': None, 'plant_id': '', 'name': spot.pop('name', 'Already on site: keep'),
                      'category': 'existing', 'existing': True, **spot})
     return {'width': _m(width), 'length': _m(length), 'types': types, 'items': rows, 'outline': yard_outline(dims)}
+
+
+def _site_features(dims, width, length, where):
+    """A pool and a pool pump the customer marked on their yard (dimensions.siteSurvey: site_survey.py), as
+    already-on-site spots with their `area` and a name that tells the crew what to keep clear."""
+    survey = dims.get('siteSurvey') if isinstance(dims.get('siteSurvey'), dict) else {}
+    spots = []
+    for item in survey.get('items') or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get('kind') == 'pool':
+            x0, x1 = sorted((_num(item.get('x0')), _num(item.get('x1'))))
+            z0, z1 = sorted((_num(item.get('z0')), _num(item.get('z1'))))
+            if x1 - x0 < 0.5 or z1 - z0 < 0.5:
+                continue
+            deck = max(0.0, min(3.0, _num(item.get('deck'))))
+            spot = where((x0 + x1) / 2, (z0 + z1) / 2)   # the plan's marker in its middle…
+            side = spot['side']
+            spot.update(from_house=_m(length - z1),       # …the tape to the water's edge nearest the house
+                        from_side=_m(x0 if side == 'left' else width - x1))
+            shape = 'round' if item.get('shape') == 'round' else 'rect'
+            spot['area'] = {'kind': 'pool', 'x0': _m(x0), 'z0': _m(z0), 'x1': _m(x1), 'z1': _m(z1), 'shape': shape, 'deck': _m(deck)}
+            spot['name'] = (f'Pool, already on site (to the water\'s edge): keep the {deck:g} m deck clear' if deck
+                            else 'Pool, already on site (to the water\'s edge): keep its edge clear')
+            spots.append(spot)
+        elif item.get('kind') == 'pump':
+            x, z, h = _num(item.get('x')), _num(item.get('z')), PUMP_PAD / 2
+            spot = where(x, z)
+            spot['area'] = {'kind': 'pump', 'x0': _m(x - h), 'z0': _m(z - h), 'x1': _m(x + h), 'z1': _m(z + h)}
+            spot['name'] = 'Pool pump & filter, already on site: keep the side towards the pool open'
+            spots.append(spot)
+    return spots
 
 
 def yard_outline(dims):
@@ -185,6 +223,28 @@ def plan_drawing(design, data, width, max_height, font, bold):
     for t in (bx, bx + bar * scale):
         d.add(Line(t, by - 2.5, t, by + 2.5, strokeColor=dark, strokeWidth=1))
     d.add(String(bx + bar * scale + 4, by - 2.5, f'{bar} m  ·  grid squares are 1 m', fontName=font, fontSize=6.5, fillColor=mid))
+
+    # A pool (its deck, then the water) and a pool pump's pad, already on site: to scale, under the labels
+    for item in data['items']:
+        a = item.get('area')
+        if not isinstance(a, dict):
+            continue
+        x0, z0, x1, z1 = a['x0'], a['z0'], a['x1'], a['z1']
+        if a['kind'] == 'pump':
+            d.add(Rect(X(x0), Y(z1), (x1 - x0) * scale, (z1 - z0) * scale, fillColor=colors.HexColor('#cbd5e1'),
+                       strokeColor=colors.HexColor('#475569'), strokeWidth=0.6))
+            continue
+        k = a.get('deck') or 0
+        if k:
+            dx0, dz0, dx1, dz1 = max(0, x0 - k), max(0, z0 - k), min(lot_w, x1 + k), min(lot_l, z1 + k)
+            d.add(Rect(X(dx0), Y(dz1), (dx1 - dx0) * scale, (dz1 - dz0) * scale, fillColor=colors.HexColor('#e7e2d8'),
+                       strokeColor=colors.HexColor('#a8a29e'), strokeWidth=0.5))
+        water, rim = colors.HexColor('#7dd3fc'), colors.HexColor('#0284c7')
+        if a.get('shape') == 'round':
+            d.add(Ellipse(X((x0 + x1) / 2), Y((z0 + z1) / 2), (x1 - x0) / 2 * scale, (z1 - z0) / 2 * scale,
+                          fillColor=water, strokeColor=rim, strokeWidth=0.8))
+        else:
+            d.add(Rect(X(x0), Y(z1), (x1 - x0) * scale, (z1 - z0) * scale, fillColor=water, strokeColor=rim, strokeWidth=0.8))
 
     fills = {'plant': '#16a34a', 'hardscape': '#78716c', 'furniture': '#b45309', 'existing': '#334155'}
     r = max(4.5, min(9, scale * 0.35))

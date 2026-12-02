@@ -9,6 +9,13 @@ x 0..width left → right, z 0..length with z = 0 the BACK of the yard and z = l
   screen  {kind, edge, a, b}             a stretch of fence or wall to hide (a..b metres along that edge of the
           {kind, edge, x0, z0, x1, z1}   box), or, on a yard with its own shape, the stretch of its outline itself
   view    {kind, x0, z0, x1, z1}         keep the view open (low plants only)
+  pool    {kind, x0, z0, x1, z1, shape, deck}  a swimming pool they already have (we landscape round it, we never
+          build one): the water's box, shape 'rect' or 'round' (an oval in that box), and the width of the paved
+          deck round it (m). The pool and its deck are hard ground like `clear`; trees keep back from the water
+          (layout_engine.Site.near_pool).
+  pump    {kind, x, z}                    the pool's pump and filter: a PUMP_PAD concrete pad there, one side kept open
+          to service it (the side towards the pool), the other open sides screened with shrubs (layout_engine
+          plant_pump_screens); sides against a wall are left as they are.
 and survey.outline: the yard's shape when it isn't the whole W × L box (lot_shape.py), survey.sun: sun_map.py.
 
 The yard photo: once lined up (photoPose.js), every tap on it is a real spot, and the browser reads its colours
@@ -26,16 +33,22 @@ are checked and kept with the design for the engine to use in its next step (pat
 import json
 import math
 
-from .layout_engine import GRID, SiteRules
+from .layout_engine import GRID, PUMP_ACCESS, PUMP_PAD, SiteRules
 from . import lot_shape, sun_map
 
-KINDS = ('clear', 'keep', 'entry', 'screen', 'view')
+KINDS = ('clear', 'keep', 'entry', 'screen', 'view', 'pool', 'pump')
 EDGES = ('back', 'front', 'left', 'right')
 MAX_ITEMS = 40
 MAX_LABEL = 40
 KEEP_R = (0.2, 8.0)          # canopy radius of a kept plant, metres
 SOURCES = ('photo', 'found')  # item.src: marked on the photo / found in it by the photo reading
 GRASS_LAWN = 0.5             # this much of the seen yard looking like grass = an existing lawn
+POOL_SHAPES = ('rect', 'round')
+POOL_MIN = 1.0               # m: the shortest side of a pool (a plunge pool); smaller is a tap, not a pool
+POOL_DECK = (0.0, 3.0)       # m: the paved deck round the pool
+POOL_DECK_DEFAULT = 1.2      # m: room to walk round the pool wet and barefoot, and to keep grass and mulch out
+PUMP_WALL = 0.8              # m: a pump pad side this close to the lot's edge is against the wall (not screened)
+PUMP_SIDES = {'back': (0, -1), 'front': (0, 1), 'left': (-1, 0), 'right': (1, 0)}   # outward normal (x, z)
 
 
 class SurveyError(ValueError):
@@ -114,6 +127,20 @@ def parse(raw, width, length):
             if x1 - x0 < 0.1 or z1 - z0 < 0.1:
                 continue   # a tap, not an area
             out.append({'kind': kind, 'x0': x0, 'z0': z0, 'x1': x1, 'z1': z1, 'label': label, **src})
+        elif kind == 'pool':
+            x0, x1 = sorted((_num(item.get('x0'), 0, W), _num(item.get('x1'), 0, W)))
+            z0, z1 = sorted((_num(item.get('z0'), 0, L), _num(item.get('z1'), 0, L)))
+            if x1 - x0 < POOL_MIN or z1 - z0 < POOL_MIN:
+                raise SurveyError(f'A pool must be at least {POOL_MIN:g} m on each side. Drag a bigger box over it.')
+            deck = item.get('deck')
+            deck = POOL_DECK_DEFAULT if deck in (None, '') else _num(deck, *POOL_DECK)
+            shape = item.get('shape') if item.get('shape') in POOL_SHAPES else 'rect'
+            out.append({'kind': kind, 'x0': x0, 'z0': z0, 'x1': x1, 'z1': z1, 'shape': shape, 'deck': deck,
+                        'label': label, **src})
+        elif kind == 'pump':
+            h = PUMP_PAD / 2   # the pad stays inside the lot
+            out.append({'kind': kind, 'x': _num(item.get('x'), h, max(h, W - h)), 'z': _num(item.get('z'), h, max(h, L - h)),
+                        'label': label, **src})
         elif kind == 'keep':
             out.append({'kind': kind, 'x': _num(item.get('x'), 0, W), 'z': _num(item.get('z'), 0, L),
                         'r': _num(item.get('r'), *KEEP_R), 'label': label, **src})
@@ -176,6 +203,63 @@ def screen_segment(item, width, length):
             'left': ((0.0, a), (0.0, b)), 'right': ((W, a), (W, b))}[item['edge']]
 
 
+def pool_deck(item, width=None, length=None):
+    """A pool and the deck round it as one box (x0, z0, x1, z1), inside the lot when its size is given."""
+    d = float(item.get('deck') or 0)
+    x0, z0, x1, z1 = item['x0'] - d, item['z0'] - d, item['x1'] + d, item['z1'] + d
+    if width and length:
+        x0, z0, x1, z1 = max(0.0, x0), max(0.0, z0), min(float(width), x1), min(float(length), z1)
+    return (round(x0, 3), round(z0, 3), round(x1, 3), round(z1, 3))
+
+
+def pump_pad(item):
+    """The concrete pad under a pool's pump and filter: (x0, z0, x1, z1)."""
+    h = PUMP_PAD / 2
+    return (round(item['x'] - h, 3), round(item['z'] - h, 3), round(item['x'] + h, 3), round(item['z'] + h, 3))
+
+
+def pump_sides(item, survey, width, length):
+    """(access side, screened sides) of a pump's pad: the sides against the lot's edge are left alone, the open side
+    facing the nearest pool (else the middle of the yard) stays open to service it, the rest are screened."""
+    x0, z0, x1, z1 = pump_pad(item)
+    W, L = float(width or 0), float(length or 0)
+    room = {'back': z0, 'front': L - z1, 'left': x0, 'right': W - x1}
+    open_sides = [s for s in PUMP_SIDES if not (W and L) or room[s] >= PUMP_WALL]
+    if not open_sides:
+        return None, ()
+    pools = [i for i in survey.get('items', []) if i.get('kind') == 'pool']
+    cx, cz = item['x'], item['z']
+    if pools:
+        near = min(pools, key=lambda p: math.hypot((p['x0'] + p['x1']) / 2 - cx, (p['z0'] + p['z1']) / 2 - cz))
+        tx, tz = (near['x0'] + near['x1']) / 2, (near['z0'] + near['z1']) / 2
+    else:
+        tx, tz = W / 2, L / 2
+    access = max(open_sides, key=lambda s: PUMP_SIDES[s][0] * (tx - cx) + PUMP_SIDES[s][1] * (tz - cz))
+    return access, tuple(s for s in open_sides if s != access)
+
+
+def pump_access(item, side):
+    """The strip kept open on a pad's service side: (x0, z0, x1, z1)."""
+    x0, z0, x1, z1 = pump_pad(item)
+    a = PUMP_ACCESS
+    return {'back': (x0, z0 - a, x1, z0), 'front': (x0, z1, x1, z1 + a),
+            'left': (x0 - a, z0, x0, z1), 'right': (x1, z0, x1 + a, z1)}[side]
+
+
+def hard_ground(survey, width=None, length=None):
+    """Every box of hard ground the customer marked, where nothing is planted and no lawn grows: their
+    keep-clear areas, each pool with its deck and each pump's pad. [(x0, z0, x1, z1)]"""
+    items = (survey or {}).get('items', [])
+    return ([(i['x0'], i['z0'], i['x1'], i['z1']) for i in items if i.get('kind') == 'clear']
+            + [pool_deck(i, width, length) for i in items if i.get('kind') == 'pool']
+            + [pump_pad(i) for i in items if i.get('kind') == 'pump'])
+
+
+def hard_area(survey, width=None, length=None):
+    """m² of that hard ground (boxes may overlap a little; the customer marks them by hand)."""
+    return sum(max(0.0, x1 - x0) * max(0.0, z1 - z0) for x0, z0, x1, z1 in hard_ground(survey, width, length))
+
+
 def keep_clear_cells(survey, site):
     """Engine grid cells (gx, gz) that touch a keep-clear area or a kept plant's canopy."""
     cells = set()
@@ -184,12 +268,12 @@ def keep_clear_cells(survey, site):
     if shape:   # outside the yard's own shape (cells mostly outside it)
         cells |= {(gx, gz) for gx in range(grid) for gz in range(grid)
                   if not lot_shape.contains(shape, (gx + 0.5) * cw, (gz + 0.5) * cl)}
+    for x0, z0, x1, z1 in hard_ground(survey, site.width, site.length):
+        gx0, gx1 = int(x0 / cw), min(grid - 1, int((x1 - 1e-9) / cw))
+        gz0, gz1 = int(z0 / cl), min(grid - 1, int((z1 - 1e-9) / cl))
+        cells |= {(gx, gz) for gx in range(gx0, gx1 + 1) for gz in range(gz0, gz1 + 1)}
     for item in survey['items']:
-        if item['kind'] == 'clear':
-            gx0, gx1 = int(item['x0'] / cw), min(grid - 1, int((item['x1'] - 1e-9) / cw))
-            gz0, gz1 = int(item['z0'] / cl), min(grid - 1, int((item['z1'] - 1e-9) / cl))
-            cells |= {(gx, gz) for gx in range(gx0, gx1 + 1) for gz in range(gz0, gz1 + 1)}
-        elif item['kind'] == 'keep':
+        if item['kind'] == 'keep':
             x, z, r = item['x'], item['z'], item['r']
             for gx in range(max(0, int((x - r) / cw)), min(grid - 1, int((x + r) / cw)) + 1):
                 for gz in range(max(0, int((z - r) / cl)), min(grid - 1, int((z + r) / cl)) + 1):
@@ -214,15 +298,20 @@ def sun_hours(survey, width, length):
 def rules(survey, width=None, length=None):
     """The survey as the engine's rules (exact shapes, gates, screens, views, sun): layout_engine.SiteRules."""
     items = survey['items']
+    pumps = [(i, pump_sides(i, survey, width, length)) for i in items if i['kind'] == 'pump']
     return SiteRules(
         sun=sun_hours(survey, width, length) if width and length else None,
         outline=outline(survey),
         house_walls=house_walls(survey),
-        clear=tuple((i['x0'], i['z0'], i['x1'], i['z1']) for i in items if i['kind'] == 'clear'),
+        # a pool's deck and a pump's pad are kept clear like a patio, and the pump's service side too
+        clear=tuple(hard_ground(survey, width, length))
+        + tuple(pump_access(i, side) for i, (side, _) in pumps if side),
         keeps=tuple((i['x'], i['z'], i['r']) for i in items if i['kind'] == 'keep'),
         entries=tuple((i['x'], i['z'], i['edge']) for i in items if i['kind'] == 'entry'),
         screens=tuple((i['edge'], *screen_segment(i, width or 0, length or 0)) for i in items if i['kind'] == 'screen'),
         views=tuple((i['x0'], i['z0'], i['x1'], i['z1']) for i in items if i['kind'] == 'view'),
+        pools=tuple((i['x0'], i['z0'], i['x1'], i['z1'], i['shape'], i['deck']) for i in items if i['kind'] == 'pool'),
+        pumps=tuple((*pump_pad(i), screens) for i, (_, screens) in pumps),
     )
 
 
@@ -245,6 +334,12 @@ def note(survey):
     if count['entry']:
         parts.append(f"made a path from your {'gate or door' if count['entry'] == 1 else str(count['entry']) + ' gates and doors'} "
                      "to the lawn")
+    if count['pool']:
+        decks = sorted({i['deck'] for i in survey['items'] if i['kind'] == 'pool'})
+        deck = f"a {decks[0]:g} m deck" if len(decks) == 1 and decks[0] > 0 else 'the deck'
+        parts.append(f"kept {deck} round your pool{'s' if count['pool'] > 1 else ''} clear and trees well back from the water")
+    if count['pump']:
+        parts.append("left your pool pump room to service it")
     if count['view']:
         parts.append(f"kept only low plants in the view{'s' if count['view'] > 1 else ''} you want to keep")
     if survey.get('sun'):

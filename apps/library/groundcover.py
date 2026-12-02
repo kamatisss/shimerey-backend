@@ -11,6 +11,8 @@ a year). Priced per m² covered (InventoryItem.is_groundcover, unit_price per m�
 """
 import math
 
+from .site_survey import hard_area
+
 MAX_BUDGET_SHARE = 0.4      # of a design's plant budget, at most
 MIN_AREA = 1.0              # m²: less than this isn't worth a line on the quote
 TALL = 2.4                  # m: plants this tall (grown) shade the ground under their crown
@@ -33,11 +35,11 @@ def items_for(catalog, preferred=()):
     return sun, shade
 
 
-def bed_area(site_area, plan, survey):
-    """m² of planting bed: the yard less the open lawn, the paths from the gates and the marked hard ground."""
+def bed_area(site_area, plan, survey, width=None, length=None):
+    """m² of planting bed: the yard less the open lawn, the paths from the gates and the marked hard ground
+    (keep-clear areas, a pool and its deck)."""
     paths = sum(max(0.0, x1 - x0) * max(0.0, z1 - z0) for x0, x1, z0, z1 in (plan.paths or ()))
-    clear = sum(max(0.0, i['x1'] - i['x0']) * max(0.0, i['z1'] - i['z0'])
-                for i in (survey or {}).get('items', []) if i.get('kind') == 'clear')
+    clear = hard_area(survey, width, length)
     return max(0.0, float(site_area) - plan.lawn_area() - paths - clear)
 
 

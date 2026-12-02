@@ -130,6 +130,15 @@ class InventoryItem(models.Model):
                                   help_text="Shape of the plant. Plants only.")
     design_role = models.CharField(max_length=10, choices=ROLE_CHOICES, blank=True, default='',
                                    help_text="The job it does best in a design. Plants only; empty = by its height.")
+    # Beside a swimming pool the customer has (layout_engine.pool_setback): 'keep_away' = drops leaves, flowers or
+    # fruit into the water, has thorns or spines for bare feet, or roots that lift paving (3 m from the water);
+    # 'ok' = clean and safe at the deck's edge (only its crown kept off the water); '' = by its height.
+    NEAR_POOL_CHOICES = [
+        ('ok', 'Fine beside a pool'),
+        ('keep_away', 'Keep away from a pool'),
+    ]
+    near_pool = models.CharField(max_length=10, choices=NEAR_POOL_CHOICES, blank=True, default='',
+                                 help_text="Beside a swimming pool. Plants only; empty = by its height (trees kept back).")
 
     class Meta:
         ordering = ['category', 'name']

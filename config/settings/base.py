@@ -173,8 +173,10 @@ MEDIA_ON_R2 = False
 
 # ─── PayMongo Configuration ───────────────────────────────────────────────────
 # Set these in your .env file (see .env.example). Never commit real keys.
-PAYMONGO_SECRET_KEY     = os.environ.get('PAYMONGO_SECRET_KEY', '')
-PAYMONGO_WEBHOOK_SECRET = os.environ.get('PAYMONGO_WEBHOOK_SECRET', '')
+# Trimmed: a key pasted into a host's dashboard easily picks up a space, a line break or the quotes from .env, and
+# PayMongo then answers 401 ("Received non-200 response: 404": no such key)
+PAYMONGO_SECRET_KEY     = os.environ.get('PAYMONGO_SECRET_KEY', '').strip().strip('"\'').strip()
+PAYMONGO_WEBHOOK_SECRET = os.environ.get('PAYMONGO_WEBHOOK_SECRET', '').strip().strip('"\'').strip()
 # Methods offered on the hosted checkout page (each must be enabled on your PayMongo account)
 PAYMONGO_PAYMENT_METHODS = [m.strip() for m in os.environ.get(
     'PAYMONGO_PAYMENT_METHODS', 'qrph,gcash,paymaya,card,grab_pay').split(',') if m.strip()]

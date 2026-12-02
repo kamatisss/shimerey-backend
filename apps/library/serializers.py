@@ -158,7 +158,7 @@ class InventoryItemSerializer(serializers.ModelSerializer):
                   'is_active', 'reorder_level', 'is_low_stock', 'avg_rating', 'review_count',
                   'sunlight', 'water_need', 'is_invasive', 'is_groundcover', 'planting_height', 'mature_height',
                   'planting_spread', 'established_spread', 'mature_spread', 'years_to_mature', 'specimen_price', 'specimen_height',
-                  'flower_color', 'foliage_color', 'plant_form', 'design_role', 'feature_type']
+                  'flower_color', 'foliage_color', 'plant_form', 'design_role', 'near_pool', 'feature_type']
         read_only_fields = ['is_active']   # archive / restore have their own actions
 
     def validate_spacing_cm(self, value):
@@ -252,6 +252,7 @@ class InventoryItemSerializer(serializers.ModelSerializer):
             attrs['years_to_mature'] = None
             attrs['specimen_price'] = attrs['specimen_height'] = None
             attrs['flower_color'] = attrs['foliage_color'] = attrs['plant_form'] = attrs['design_role'] = ''
+            attrs['near_pool'] = ''
             return attrs
         attrs['feature_type'] = ''   # plants are placed as plants
         get = lambda k: attrs[k] if k in attrs else getattr(inst, k, None)

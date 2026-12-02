@@ -127,6 +127,23 @@ SAMPLE_LOOKS = {
 }
 LOOK_FIELDS = ('flower_color', 'foliage_color', 'plant_form', 'design_role')
 
+# Beside a swimming pool (InventoryItem.near_pool), as a landscaper plants round a pool in a Philippine garden: clean,
+# tidy plants at the deck's edge; anything that drops litter in the water every day, has spines for bare feet or roots
+# that lift paving kept 3 m back. Only filled when empty; the office corrects them in Inventory.
+SAMPLE_NEAR_POOL = {
+    'Christmas Palm': 'ok',         # the classic poolside palm: tidy crown (trim the red fruit clusters)
+    'Codiaeum variegatum': 'ok',    # no litter, colour all year (milky sap: not where it gets broken)
+    'Geranium': 'ok',
+    'Heliconia rostrata': 'ok',     # bold tropical look; cut old stems before they fall
+    'Peace Lily': 'ok',
+    'Strelitzia': 'ok',
+    'Bamboo': 'keep_away',          # running roots and a steady rain of leaves
+    'Banana': 'keep_away',          # shredded leaves and staining sap
+    'Hibiscus': 'keep_away',        # a dropped flower in the water every day
+    'Livistona palm': 'keep_away',  # spiny leaf stalks at bare-foot height
+    'Plumeria': 'keep_away',        # sheds leaves and flowers all through the dry season
+}
+
 # Years after planting until the sample plants reach their fully grown size (mature_height), in a lowland
 # Philippine home garden from our usual nursery size. Shown on the 3D "Fully grown" card and in the proposal, so
 # customers don't read the fully grown view as next year's garden. Rough horticultural estimates: fast soft plants
@@ -291,6 +308,19 @@ class Command(BaseCommand):
                                 f'Set sample flower colour, leaf colour, shape and design role for {len(looked)} plants '
                                 f'(demo; correct them in Inventory)',
                                 link='/inventory', products=looked)
+            pooled = []
+            for name, value in SAMPLE_NEAR_POOL.items():
+                item = InventoryItem.objects.filter(name=name, category='plant').first()
+                if item is None or item.near_pool:
+                    continue
+                pooled.append(name)
+                if not dry:
+                    item.near_pool = value
+                    item.save(update_fields=['near_pool'])
+            if pooled and not dry:
+                activity.record(None, 'stock', 'sample_near_pool_loaded',
+                                f'Set sample "beside a pool" for {len(pooled)} plants (demo; correct them in Inventory)',
+                                link='/inventory', products=pooled)
             if spaced and not dry:
                 activity.record(None, 'stock', 'sample_spacing_loaded',
                                 f'Set sample planting distances for {len(spaced)} products (demo; set real ones in Inventory)',
@@ -315,6 +345,8 @@ class Command(BaseCommand):
             self.stdout.write(f'  {name:22} specimen size ₱{sp:,} planted at {sh:g} m (was empty)')
         for name in looked:
             self.stdout.write(f'  {name:22} looks: {", ".join(v for v in SAMPLE_LOOKS[name] if v)}')
+        for name in pooled:
+            self.stdout.write(f'  {name:22} beside a pool: {"fine" if SAMPLE_NEAR_POOL[name] == "ok" else "keep away"}')
         missing = [m for m in missing if m not in added]
         if missing:
             self.stdout.write(f'Not in the catalog (skipped): {", ".join(missing)}')

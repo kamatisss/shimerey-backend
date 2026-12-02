@@ -5802,6 +5802,29 @@ class SettingOutTests(APITestCase):
         pdf = b''.join(r.streaming_content) if getattr(r, 'streaming', False) else r.content
         self.assertTrue(pdf.startswith(b'%PDF'))
 
+    def test_a_pool_and_its_pump_are_on_the_plan_as_already_on_site(self):
+        from apps.library.setting_out import setting_out
+        self.design.dimensions = {'width': 8, 'length': 12, 'siteSurvey': {'items': [
+            {'kind': 'pool', 'x0': 2, 'z0': 3, 'x1': 5, 'z1': 8, 'shape': 'round', 'deck': 1.2},
+            {'kind': 'pump', 'x': 7.5, 'z': 5},
+            {'kind': 'clear', 'x0': 0, 'z0': 0, 'x1': 1, 'z1': 1}]}}   # a plain keep-clear area isn't listed
+        self.design.save(update_fields=['dimensions'])
+        so = setting_out(self.design)
+        rows = {r['label']: r for r in so['items']}
+        self.assertEqual(set(rows), {'1.1', '2.1', '2.2', 'E1', 'E2', 'E3'})   # from the house out: pool, pump, kept tree
+        pool, pump = rows['E1'], rows['E2']
+        self.assertEqual((pool['from_house'], pool['side'], pool['from_side']), (4.0, 'left', 2.0))   # to the water's edge
+        self.assertEqual(pool['area'], {'kind': 'pool', 'x0': 2.0, 'z0': 3.0, 'x1': 5.0, 'z1': 8.0, 'shape': 'round', 'deck': 1.2})
+        self.assertIn('keep the 1.2 m deck clear', pool['name'])
+        self.assertEqual((pump['from_house'], pump['side'], pump['from_side']), (7.0, 'right', 0.5))
+        self.assertEqual(pump['area'], {'kind': 'pump', 'x0': 7.0, 'z0': 4.5, 'x1': 8.0, 'z1': 5.5})
+        self.assertTrue(pool['existing'] and pump['existing'])
+        self.assertEqual(rows['E3']['name'], 'Already on site: keep')
+        # The work order draws them
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {RefreshToken.for_user(self.crew).access_token}')
+        r = self.client.get(f'/api/bookings/{self.booking.id}/generate_pdf/')
+        self.assertEqual(r.status_code, status.HTTP_200_OK)
+
     def test_design_without_items_has_no_plan(self):
         from apps.library.models import GardenDesign
         from apps.library.setting_out import setting_out
@@ -6463,6 +6486,162 @@ class SiteSurveyEngineTests(APITestCase):
         site = E.Site(10, 12, rules=E.SiteRules(views=((0, 0, 10, 12),)))
         kinds = {n['kind'] for n in E.review([{'plant_id': palm.id, 'x': 5, 'z': 11.8}], specs, site)}
         self.assertTrue({'house', 'view'} <= kinds, kinds)
+
+
+class PoolTests(APITestCase):
+    """A swimming pool the customer already has ("Mark your yard" → Pool): we landscape round it, never build one.
+    Its deck stays clear, trees and running roots keep back from the water, palms may stand closer."""
+
+    def setUp(self):
+        GenerateLayoutsViewTests.setUp(self)
+        from apps.library.models import InventoryItem
+        InventoryItem.objects.filter(id=3).update(plant_form='palm')   # Palm Tree: a palm; Oak Tree stays a tree
+        self.pool = {'kind': 'pool', 'x0': 3, 'z0': 4, 'x1': 7, 'z1': 8, 'shape': 'rect', 'deck': 1.2}
+
+    def _specs(self):
+        from apps.library import layout_engine as E
+        from apps.library.models import InventoryItem
+        return {s.id: s for s in E.specs_from_inventory(InventoryItem.objects.all())}
+
+    def test_parse_cleans_a_pool(self):
+        from apps.library import site_survey as S
+        s = S.parse({'items': [{'kind': 'pool', 'x0': 7, 'z0': 9, 'x1': 2, 'z1': 3},                   # no shape or deck
+                               {'kind': 'pool', 'x0': 0, 'z0': 0, 'x1': 3, 'z1': 2, 'shape': 'kidney', 'deck': 9}]}, 10, 12)
+        a, b = s['items']
+        self.assertEqual((a['x0'], a['z0'], a['x1'], a['z1'], a['shape'], a['deck']), (2.0, 3.0, 7.0, 9.0, 'rect', S.POOL_DECK_DEFAULT))
+        self.assertEqual((b['shape'], b['deck']), ('rect', 3.0))                                       # unknown shape, deck capped
+        with self.assertRaises(S.SurveyError):
+            S.parse({'items': [{'kind': 'pool', 'x0': 1, 'z0': 1, 'x1': 1.5, 'z1': 5}]}, 10, 12)       # too narrow for a pool
+        # The pool and its deck are hard ground, clipped to the lot
+        self.assertEqual(S.hard_ground(s, 10, 12)[1], (0.0, 0.0, 6.0, 5.0))
+        self.assertAlmostEqual(S.hard_area({'items': [{'kind': 'pool', 'x0': 3, 'z0': 4, 'x1': 7, 'z1': 8, 'deck': 1}]}, 10, 12), 36)
+
+    def test_the_rules_round_the_water(self):
+        from apps.library import layout_engine as E
+        specs = self._specs()
+        oak, palm, fern = specs['1'], specs['3'], specs['2']
+        bamboo = E.PlantSpec('9', 'Bamboo', 100, 5, 1.0, 0.8, is_invasive=True)
+        site = E.Site(10, 12, rules=E.SiteRules(pools=((3, 4, 7, 8, 'rect'),)))
+        gap = max(E.POOL_TREE_GAP, oak.spacing / 2)
+        self.assertTrue(site.near_pool(oak, 5, 8 + gap - 0.1))
+        self.assertFalse(site.near_pool(oak, 5, 8 + gap + 0.1))
+        self.assertTrue(site.near_pool(bamboo, 5, 9.5))                    # running roots, whatever the height
+        self.assertFalse(site.near_pool(fern, 5, 8.3))                     # small plants: only the deck applies
+        palm_gap = max(E.POOL_PALM_GAP, palm.spacing / 2)                  # a palm: its crown just off the water
+        self.assertLess(palm_gap, gap)
+        self.assertFalse(site.near_pool(palm, 5, 8 + palm_gap + 0.05))
+        self.assertTrue(site.near_pool(palm, 5, 8 + palm_gap - 0.05))
+        # A round pool is an oval in its box: its box's corner is further from the water than its side
+        self.assertAlmostEqual(E.pool_edge_dist((3, 4, 7, 8, 'round'), 5, 10), 2.0, places=2)
+        self.assertAlmostEqual(E.pool_edge_dist((3, 4, 7, 8, 'round'), 7, 8), 2 * 2 ** 0.5 - 2, places=2)
+        self.assertEqual(E.pool_edge_dist((3, 4, 7, 8, 'round'), 5, 6), 0.0)
+        notes = E.review([{'plant_id': oak.id, 'x': 5, 'z': 9.5}], list(specs.values()), site)
+        self.assertIn('pool', {n['kind'] for n in notes}, notes)
+        self.assertIn('Too close to the pool', [n for n in notes if n['kind'] == 'pool'][0]['short'][0])
+
+    def test_designs_keep_the_deck_clear_and_trees_back(self):
+        from apps.library import layout_engine as E, site_survey as S
+        specs = self._specs()
+        survey = {'items': [self.pool]}
+        r = self.client.post(self.url, {**self.valid, 'preferred_plant_ids': [], 'site_survey': survey}, format='json')
+        self.assertEqual(r.status_code, 200, r.data)
+        site = E.Site(10, 12, rules=S.rules(S.parse(survey, 10, 12), 10, 12))
+        for d in r.data['designs']:
+            planted = [p for p in d['plants'] if not p.get('is_existing')]
+            self.assertTrue(planted, d['design_name'])
+            for p in planted:
+                spec = specs[str(p['plant_id'])]
+                self.assertFalse(1.8 <= p['x'] <= 8.2 and 2.8 <= p['z'] <= 9.2, (d['design_name'], p))   # not on the pool or deck
+                self.assertFalse(site.near_pool(spec, p['x'], p['z']), (d['design_name'], p))
+            self.assertTrue(any('1.2 m deck round your pool' in n for n in d['adjustments']), d['adjustments'])
+            if d['garden_plan'].get('lawn_area') is not None:   # the lawn isn't priced over the pool
+                self.assertLessEqual(d['garden_plan']['lawn_area'], 120 - 6.4 * 6.4 + 0.1, d['design_name'])
+        self.assertEqual(r.data['site_survey']['items'][0]['kind'], 'pool')
+
+    # ── Phase 2: the office's "beside a pool", the pump and filter, the walk from the house, deck lights ──
+    def test_the_office_says_which_plants_suit_a_pool(self):
+        from dataclasses import replace
+        from io import StringIO
+        from django.core.management import call_command
+        from apps.library import layout_engine as E
+        from apps.library.models import InventoryItem, StaffProfile
+        specs = self._specs()
+        oak, fern, rose = specs['1'], specs['2'], specs['4']
+        self.assertEqual(E.pool_setback(rose), 0.0)                                       # a low plant: only the deck
+        self.assertEqual(E.pool_setback(replace(rose, near_pool='keep_away')), E.POOL_TREE_GAP)   # litter: 3 m
+        self.assertEqual(E.pool_setback(replace(oak, near_pool='ok')), max(E.POOL_PALM_GAP, oak.spacing / 2))
+        self.assertEqual(E.pool_setback(replace(fern, near_pool='ok')), 0.0)
+        site = E.Site(10, 12, rules=E.SiteRules(pools=((3, 4, 7, 8, 'rect', 1.2),)))
+        notes = E.review([{'plant_id': '4', 'x': 5, 'z': 9.6}], [replace(rose, near_pool='keep_away')], site)
+        self.assertIn('drops leaves or flowers', [n for n in notes if n['kind'] == 'pool'][0]['message'])
+        # The Inventory form: set and cleared by the office; only for plants
+        office = User.objects.create_user(username='pooloffice', password='pw', is_staff=True)
+        StaffProfile.objects.create(user=office, role='OFFICE_ADMIN')
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {RefreshToken.for_user(office).access_token}')
+        r = self.client.patch('/api/inventory/4/', {'near_pool': 'keep_away'}, format='multipart')
+        self.assertEqual((r.status_code, r.data.get('near_pool')), (200, 'keep_away'), r.data)
+        self.assertEqual(self.client.patch('/api/inventory/4/', {'near_pool': 'maybe'}, format='multipart').status_code, 400)
+        bench = InventoryItem.objects.create(name='Bench', category='furniture', unit_price=3000, stock_quantity=2)
+        r = self.client.patch(f'/api/inventory/{bench.id}/', {'near_pool': 'ok'}, format='multipart')
+        self.assertEqual((r.status_code, r.data.get('near_pool')), (200, ''), r.data)
+        # The sample values fill only what's empty
+        hib = InventoryItem.objects.create(name='Hibiscus', category='plant', unit_price=150, stock_quantity=3)
+        palm = InventoryItem.objects.create(name='Christmas Palm', category='plant', unit_price=900, stock_quantity=3,
+                                            near_pool='keep_away')
+        call_command('load_sample_prices', stdout=StringIO())
+        hib.refresh_from_db(); palm.refresh_from_db()
+        self.assertEqual((hib.near_pool, palm.near_pool), ('keep_away', 'keep_away'))
+
+    def test_the_pump_is_screened_but_left_open_to_service(self):
+        from apps.library import layout_engine as E, site_survey as S
+        pump = {'kind': 'pump', 'x': 9.6, 'z': 6}   # against the right wall, the pool to its left
+        survey = S.parse({'items': [self.pool, pump]}, 10, 12)
+        item = survey['items'][1]
+        self.assertEqual((item['x'], item['z']), (9.5, 6.0))                     # the pad kept inside the lot
+        self.assertEqual(S.pump_sides(item, survey, 10, 12), ('left', ('back', 'front')))
+        self.assertIn((9.0, 5.5, 10.0, 6.5), S.hard_ground(survey, 10, 12))   # the pad
+        rules = S.rules(survey, 10, 12)
+        self.assertIn((8.4, 5.5, 9.0, 6.5), [tuple(round(v, 3) for v in c) for c in rules.clear])   # the service side
+        self.assertEqual(rules.pumps, ((9.0, 5.5, 10.0, 6.5, ('back', 'front')),))
+        site = E.Site(10, 12, rules=rules)
+        specs = self._specs()
+        r = self.client.post(self.url, {**self.valid, 'preferred_plant_ids': [], 'site_survey': {'items': [self.pool, pump]}},
+                             format='json')
+        self.assertEqual(r.status_code, 200, r.data)
+        for d in r.data['designs']:
+            planted = [p for p in d['plants'] if not p.get('is_existing')]
+            for p in planted:
+                self.assertTrue(site.is_clear(specs[str(p['plant_id'])], p['x'], p['z']), (d['design_name'], p))
+            screen = [p for p in planted if 8.5 <= p['x'] <= 10 and (4.0 <= p['z'] < 5.5 or 6.5 < p['z'] <= 8.0)]
+            self.assertTrue(screen, d['design_name'])
+            self.assertTrue(any('Hid your pool pump' in n for n in d['adjustments']), d['adjustments'])
+            self.assertTrue(any('pool pump room to service it' in n for n in d['adjustments']), d['adjustments'])
+
+    def test_a_walk_from_the_house_to_the_pool_and_lights_round_the_deck(self):
+        from apps.library import layout_engine as E, site_survey as S
+        specs = list(self._specs().values())
+        survey = S.parse({'items': [self.pool, {'kind': 'entry', 'x': 8.5, 'z': 12, 'edge': 'front'}]}, 10, 12)
+        site = E.Site(10, 12, rules=S.rules(survey, 10, 12))
+        plan = E.garden_plan('Symmetrical', site, specs)
+        # The door is right of the deck (1.8..8.2 m): in from the house, then along the deck's house side
+        self.assertIn((8.0, 9.0, 9.2, 12.0), plan.paths)
+        self.assertTrue(any(x0 < 8.2 and x1 >= 8.5 and z0 == 9.2 for x0, x1, z0, z1 in plan.paths), plan.paths)
+        # No pool, or a deck that already reaches the house: no walk to it
+        self.assertEqual(E._pool_walks(plan, E.Site(10, 12)), ())
+        far = E.Site(10, 12, rules=E.SiteRules(pools=((3, 6, 7, 11.5, 'rect', 0.0),), entries=((5, 12, 'front'),)))
+        self.assertEqual(E._pool_walks(plan, far), ())
+        light = E.PlantSpec('62', 'Path light', 400, 40, 0.3, E.LIGHT_SPACING, kind='light')
+        spots = E._light_spots(E.Layout(site, specs + [light], plan), light)
+        deck = E.pool_deck_box(site.rules.pools[0], 10, 12)
+        off = light.spacing / 2 + 0.1
+        self.assertTrue(any(abs(z - (deck[2] - off)) < 1e-6 and deck[0] <= x <= deck[1] for x, z in spots), spots)
+
+    def test_a_shared_design_shows_the_pool(self):
+        from apps.library import share
+        site = share._public_site({'items': [{**self.pool, 'shape': 'round', 'deck': 7, 'label': 'x'},
+                                             {'kind': 'pump', 'x': 1, 'z': 2, 'label': 'secret'}]})
+        self.assertEqual(site['items'], [{'kind': 'pool', 'x0': 3.0, 'z0': 4.0, 'x1': 7.0, 'z1': 8.0, 'shape': 'round', 'deck': 3.0},
+                                         {'kind': 'pump', 'x': 1.0, 'z': 2.0}])
 
 
 class SunMapTests(APITestCase):

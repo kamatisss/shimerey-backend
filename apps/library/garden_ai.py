@@ -819,7 +819,7 @@ class GenerateLayoutsView(APIView):
                 budget = asked
             gc = (0.0, 0.0, 0)
             if gc_sun is not None:
-                beds = gcover.bed_area(area, plan, survey)
+                beds = gcover.bed_area(area, plan, survey, lot_w, lot_l)
                 cover, cost = gcover.reserve(beds, gc_unit, max(0, budget - asked))   # after their asks
                 gc = (beds, cover, cost)
                 budget -= cost
@@ -1001,9 +1001,8 @@ class GenerateLayoutsView(APIView):
                     d['adjustments'] = list(d.get('adjustments') or []) + [line]
 
         # 4c. A lawn garden's lawn: the yard less the beds round its final plants (as the 3D view draws them) and the
-        # hard ground the customer marked
-        clear = sum(max(0.0, i['x1'] - i['x0']) * max(0.0, i['z1'] - i['z0'])
-                    for i in (survey or {}).get('items', []) if i.get('kind') == 'clear')
+        # hard ground the customer marked (a pool with its deck too)
+        clear = site_survey.hard_area(survey, lot_w, lot_l)
         for style, d in designs.items():
             gp = d.get('garden_plan') or {}
             if gp.get('layout') != engine.LAWN_GARDEN:

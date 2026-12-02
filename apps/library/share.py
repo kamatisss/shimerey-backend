@@ -108,6 +108,12 @@ def _public_site(survey):
             box = {k: _num(item.get(k)) or 0 for k in ('x0', 'z0', 'x1', 'z1')}
             label = item.get('label') if item.get('label') in CLEAR_LABELS else 'Other'
             items.append({'kind': 'clear', **box, 'label': label})
+        elif kind == 'pool':   # the 3D view draws its water, coping and deck
+            box = {k: _num(item.get(k)) or 0 for k in ('x0', 'z0', 'x1', 'z1')}
+            deck = min(3.0, max(0.0, _num(item.get('deck')) or 0))
+            items.append({'kind': 'pool', **box, 'shape': 'round' if item.get('shape') == 'round' else 'rect', 'deck': deck})
+        elif kind == 'pump':
+            items.append({'kind': 'pump', 'x': _num(item.get('x')) or 0, 'z': _num(item.get('z')) or 0})
     outline = [{'x': _num(p.get('x')) or 0, 'z': _num(p.get('z')) or 0, 'house': bool(p.get('house'))}
                for p in (survey.get('outline') or [])[:64] if isinstance(p, dict)]
     sun = survey.get('sun') if isinstance(survey.get('sun'), dict) else None
