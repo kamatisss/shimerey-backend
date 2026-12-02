@@ -12,7 +12,8 @@ Every change runs under a row lock on the item.
 import re
 
 from django.db import transaction
-from django.db.models import F
+from django.db.models import F, Q, TextField
+from django.db.models.functions import Cast
 
 from .models import InventoryItem, StockMovement
 
@@ -61,3 +62,58 @@ def adjust(item_id, reason, quantity, user, note=''):
         movement = StockMovement.objects.create(item=item, change=change, quantity_after=item.stock_quantity,
                                                 reason=reason, user=user, note=str(note or '').strip()[:200])
     return movement
+
+
+# ── Where an item is still used (the office's archive / delete confirms) ──
+
+ID_KEYS = ('plant_id', 'productId', 'product_id')
+
+
+def _mentions(value, key):
+    """True if this JSON (a design's placed items or plant list, a design review snapshot) places the item."""
+    if isinstance(value, dict):
+        if any(str(value.get(k)) == key for k in ID_KEYS if value.get(k) not in (None, '')):
+            return True
+        return any(_mentions(v, key) for v in value.values())
+    if isinstance(value, list):
+        return any(_mentions(v, key) for v in value)
+    return False
+
+
+def _count_json(model, field, key):
+    """Rows of `model` whose JSON `field` places the item: narrowed by the stored text, then matched exactly."""
+    rows = model.objects.annotate(_t=Cast(field, TextField())).filter(_t__contains=key).values_list(field, flat=True)
+    return sum(1 for value in rows.iterator() if _mentions(value, key))
+
+
+def usage_of(item):
+    """{orders {total, open}, reviews, designs, stock {quantity, value}, stock_moves, in_use} for one item."""
+    from .models import DesignReview, GardenDesign, Order
+    key = str(item.id)
+    lines = Order.objects.filter(items__item=item).distinct()
+    orders = {'total': lines.count(), 'open': lines.exclude(status__in=['Delivered', 'Cancelled']).count()}
+    reviews = item.reviews.count()
+    # A design places it (placed_items) or lists it in its plant list (plant_breakdown)
+    candidates = (GardenDesign.objects
+                  .annotate(_p=Cast('placed_items', TextField()), _b=Cast('plant_breakdown', TextField()))
+                  .filter(Q(_p__contains=key) | Q(_b__contains=key)).values_list('placed_items', 'plant_breakdown'))
+    designs = sum(1 for placed, plants in candidates.iterator() if _mentions(placed, key) or _mentions(plants, key))
+    versions = _count_json(DesignReview, 'snapshot', key)   # designs as the office reviewed them, before later changes
+    qty = max(0, item.stock_quantity or 0)
+    return {
+        'id': item.id, 'name': item.name, 'is_active': item.is_active,
+        'orders': orders, 'reviews': reviews, 'designs': designs, 'design_versions': versions,
+        'stock': {'quantity': qty, 'value': float(qty * (item.unit_price or 0))},
+        'stock_moves': StockMovement.objects.filter(item=item).count(),
+        'in_use': bool(orders['total'] or reviews or designs or versions),
+    }
+
+
+def drop_from_saved_carts(item_id):
+    """A deleted item leaves every saved cart (carts hold only ids and quantities)."""
+    from .models import SavedCart
+    key = str(item_id)
+    for cart in SavedCart.objects.annotate(_t=Cast('items', TextField())).filter(_t__contains=key):
+        kept = [line for line in cart.items if not (isinstance(line, dict) and str(line.get('id')) == key)]
+        if len(kept) != len(cart.items):
+            SavedCart.objects.filter(pk=cart.pk).update(items=kept)

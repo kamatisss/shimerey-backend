@@ -379,6 +379,8 @@ class GardenPlan:
     in the front border from the house onto the lawn (None when there is no front border).
     back / side / front: bed depths in metres (for the style builders and the 3D view).
     lawn None = a small courtyard, planted freely.
+    corner: a 'rect' lawn's corner radius in metres (0 = square corners; LAYOUTS 'fuller': a soft rectangle).
+    layout: which of LAYOUTS made the beds (garden_ai picks the one the budget can plant).
     """
     lawn: tuple = None
     entry: tuple = None
@@ -388,6 +390,8 @@ class GardenPlan:
     paths: tuple = ()     # ((x0, x1, z0, z1), …): walkways from the customer's gates / doors to the lawn
     outline: tuple = None      # the yard's own shape, for the views (Site.rules.outline)
     house_walls: tuple = None
+    corner: float = 0.0
+    layout: str = 'normal'
 
     def depth_inside(self, x, z):
         """How far (m) a point is inside the open area (lawn or entry); negative = outside, in a bed."""
@@ -395,7 +399,7 @@ class GardenPlan:
             return -math.inf
         if self.lawn[0] == 'rect':
             _, x0, x1, z0, z1 = self.lawn
-            d = _rect_depth(x, z, x0, x1, z0, z1)
+            d = _rounded_depth(x, z, x0, x1, z0, z1, self.corner) if self.corner else _rect_depth(x, z, x0, x1, z0, z1)
         else:
             _, cx, cz, rx, rz = self.lawn
             # Exact for a circle; for an ellipse it is never larger than the true distance outside
@@ -424,14 +428,14 @@ class GardenPlan:
             return 0.0
         if self.lawn[0] == 'rect':
             _, x0, x1, z0, z1 = self.lawn
-            area = (x1 - x0) * (z1 - z0)
+            area = (x1 - x0) * (z1 - z0) - (4 - math.pi) * self.corner ** 2   # less the rounded-off corners
         else:
             area = math.pi * self.lawn[3] * self.lawn[4]
         if self.entry:
             x0, x1, z0, z1 = self.entry
             step = 0.05
             nx, nz = max(1, round((x1 - x0) / step)), max(1, round((z1 - z0) / step))
-            lawn_only = GardenPlan(lawn=self.lawn)
+            lawn_only = GardenPlan(lawn=self.lawn, corner=self.corner)
             outside = sum(1 for i in range(nx) for j in range(nz)
                           if lawn_only.depth_inside(x0 + (i + 0.5) * step, z0 + (j + 0.5) * step) <= 0)
             area += outside * (x1 - x0) * (z1 - z0) / (nx * nz)
@@ -445,15 +449,24 @@ class GardenPlan:
         return {'outline': [{'x': a[0], 'z': a[1], 'house': (a, b) in house} for a, b in zip(pts, pts[1:] + pts[:1])]}
 
     def to_dict(self):
+        if self.layout == LAWN_GARDEN:
+            # No lawn shape: the views draw grass everywhere but the beds round the plants (plantBeds.js) and
+            # review / tidy plant freely, off the walks from the customer's gates and doors (grass to walk on).
+            # lawn_area depends on where the plants end up: garden_ai fills it in.
+            return {'lawn': None, 'entry': None, 'beds': {}, 'lawn_area': None, 'layout': LAWN_GARDEN,
+                    'paths': [dict(zip(('x0', 'x1', 'z0', 'z1'), p)) for p in self.paths], **self._shape_dict()}
         if not self.lawn:
             return {'lawn': None, 'entry': None, 'beds': {}, 'lawn_area': 0.0, **self._shape_dict()}
         lawn = ({'shape': 'rect', 'x0': self.lawn[1], 'x1': self.lawn[2], 'z0': self.lawn[3], 'z1': self.lawn[4]}
                 if self.lawn[0] == 'rect' else
                 {'shape': 'ellipse', 'cx': self.lawn[1], 'cz': self.lawn[2], 'rx': self.lawn[3], 'rz': self.lawn[4]})
+        if self.corner:
+            lawn['r'] = self.corner   # (older views draw it square: a slightly smaller lawn, never a wrong bed)
         entry = self.entry and dict(zip(('x0', 'x1', 'z0', 'z1'), self.entry))
+        extra = {'layout': self.layout} if self.layout != 'normal' else {}
         return {'lawn': lawn, 'entry': entry, 'beds': {'back': self.back, 'side': self.side, 'front': self.front},
                 'paths': [dict(zip(('x0', 'x1', 'z0', 'z1'), p)) for p in self.paths],
-                'lawn_area': self.lawn_area(), **self._shape_dict()}
+                'lawn_area': self.lawn_area(), **extra, **self._shape_dict()}
 
     @classmethod
     def from_dict(cls, d):
@@ -463,6 +476,9 @@ class GardenPlan:
         walls = tuple((a, b) for a, b, p in zip(pts, pts[1:] + pts[:1], shape) if p.get('house')) if shape else None
         lawn = (d or {}).get('lawn')
         if not lawn:
+            if (d or {}).get('layout') == LAWN_GARDEN:   # planted freely, off its walks
+                return cls(outline=pts, house_walls=walls, layout=LAWN_GARDEN, paths=tuple(
+                    tuple(float(p[k]) for k in ('x0', 'x1', 'z0', 'z1')) for p in (d.get('paths') or [])))
             return cls(outline=pts, house_walls=walls)
         keys = ('x0', 'x1', 'z0', 'z1') if lawn['shape'] == 'rect' else ('cx', 'cz', 'rx', 'rz')
         entry = d.get('entry')
@@ -471,7 +487,18 @@ class GardenPlan:
                    entry=entry and tuple(entry[k] for k in ('x0', 'x1', 'z0', 'z1')),
                    back=beds.get('back', 0.0), side=beds.get('side', 0.0), front=beds.get('front', 0.0),
                    paths=tuple(tuple(float(p[k]) for k in ('x0', 'x1', 'z0', 'z1')) for p in (d.get('paths') or [])),
-                   outline=pts, house_walls=walls)
+                   outline=pts, house_walls=walls,
+                   corner=float(lawn.get('r') or 0.0) if lawn['shape'] == 'rect' else 0.0,
+                   layout=d.get('layout') if d.get('layout') in LAYOUTS else 'normal')
+
+
+def _rounded_depth(x, z, x0, x1, z0, z1, r):
+    """Signed distance into a rectangle with corners rounded to radius r (positive inside)."""
+    cx, cz, hx, hz = (x0 + x1) / 2, (z0 + z1) / 2, (x1 - x0) / 2, (z1 - z0) / 2
+    r = min(r, hx, hz)
+    qx, qz = abs(x - cx) - (hx - r), abs(z - cz) - (hz - r)
+    outside = math.hypot(max(qx, 0.0), max(qz, 0.0)) + min(max(qx, qz), 0.0) - r
+    return -outside
 
 
 def _rect_depth(x, z, x0, x1, z0, z1):
@@ -496,6 +523,37 @@ _BEDS = {
 }
 OVAL = math.pi / 4   # an oval lawn's share of the rectangle it fills
 
+# Bed layouts, biggest beds first. On a tight budget the beds the plants and groundcover can't fill would stay bare
+# mulch, so garden_ai tries smaller ones (layouts_for) and keeps the greenest that still spends the budget:
+#   no_sides — no side beds, the lawn runs to the side walls (the back bed and the house-side border stay)
+#   fuller   — Lush only: a soft rectangle of lawn (FULLER_CORNER) instead of the oval, so the corners are lawn
+# (Beds that grow for a big budget were measured on 2026-12-01 and left out: 1.7× deeper beds cost a third of the
+# lawn for ~10% more spend, and outgrew the groundcover. A yard holds what it holds: pricing.yard_capacity, and the
+# budget picker tells the customer.)
+LAYOUTS = ('normal', 'no_sides', 'fuller', 'fuller_no_sides')
+# The lawn garden (2026-12-01), for budgets that can't plant out the beds: grass over the whole yard and each plant or
+# group in its own mulched bed (plant_beds.py), no groundcover. The plants are placed as in one of the bed layouts
+# ('lawn_garden/<layout>'; plain 'lawn_garden': the style's smallest beds) — garden_ai uses the bed layout it found
+# best for the budget, so the arrangement is that design's, with the groundcover's money spent on plants; the views
+# then draw the lawn everywhere but round the plants. garden_ai picks it when the best bed layout would still leave
+# much of its beds bare mulch.
+LAWN_GARDEN = 'lawn_garden'
+# A lawn garden keeps the lawn the main thing: its beds (round the plants, plant_beds.py) take at most this share of
+# the yard (landscapers keep about two-thirds open). garden_ai and pricing.yard_capacity both hold to it.
+LAWN_GARDEN_MAX_BEDS = 0.4
+FULLER_CORNER = 2.0   # m: the soft rectangle's corner radius (at most FULLER_CORNER_SHARE of its shorter side)
+FULLER_CORNER_SHARE = 0.3
+
+
+def layouts_for(style, site):
+    """The bed layouts a style may use on this site, biggest beds first. Symmetrical and Minimalist keep their
+    lawn's shape; side beds stay where the customer asked to screen a side (the screen needs a bed)."""
+    side_screen = any(edge in ('left', 'right') for edge, _, _ in site.rules.screens)
+    ladder = ['normal'] if side_screen else ['normal', 'no_sides']
+    if style == 'Lush / Organic':
+        ladder += ['fuller'] + ([] if side_screen else ['fuller_no_sides'])
+    return tuple(ladder)
+
 
 def screen_row(specs, quantities):
     """The tall plant the customer wants three or more of (place_quantities plants it as a row along the back
@@ -517,18 +575,30 @@ def tall_picks(specs, preferred, quantities, style):
     return tuple(out)
 
 
-def garden_plan(style, site, specs=(), seed=0, screen=None, must=()):
+def garden_plan(style, site, specs=(), seed=0, screen=None, must=(), layout='normal'):
     """
-    Where the beds and the lawn go for this style. Deterministic for (style, lot, plants, seed), so the
+    Where the beds and the lawn go for this style. Deterministic for (style, lot, plants, seed, layout), so the
     generator, the AI prompt, repair and check all see the same plan.
     The back bed is made deep enough for the biggest tall plant (its centre fits, canopy over the lawn edge).
+    layout: one of LAYOUTS ('fuller' is Lush's own; other styles read it as 'normal' / 'no_sides').
     """
+    if layout.split('/')[0] == LAWN_GARDEN:
+        # Placed as in a bed layout (default the style's smallest); drawn and priced as lawn round the plants' beds
+        base = layout.partition('/')[2] or layouts_for(style, site)[-1]
+        plan = garden_plan(style, site, specs, seed, screen, must, base if base in LAYOUTS else 'normal')
+        return replace(plan, layout=LAWN_GARDEN) if plan.lawn else plan
     W, L = site.width, site.length
     shape = site.rules.outline
     bare = GardenPlan(outline=shape, house_walls=site.rules.house_walls)
     if site.area < NO_LAWN_AREA or min(W, L) < NO_LAWN_SIDE:
         return bare
-    rule = _BEDS.get(style, _BEDS['Symmetrical'])
+    fuller = layout in ('fuller', 'fuller_no_sides') and style == 'Lush / Organic'
+    no_sides = layout in ('no_sides', 'fuller_no_sides')
+    layout = {(False, False): 'normal', (False, True): 'no_sides', (True, False): 'fuller',
+              (True, True): 'fuller_no_sides'}[(fuller, no_sides)]
+    rule = dict(_BEDS.get(style, _BEDS['Symmetrical']))
+    if no_sides:
+        rule['side'] = (0.0, 0.0, 0.0)
     # Deep enough for the biggest tall plant with a little room to move (BED_SLACK), and for an understorey
     # of shade plants in front of it when the design has any
     tall = [s for s in specs if s.is_plant and s.layer == 'tall']
@@ -598,7 +668,14 @@ def garden_plan(style, site, specs=(), seed=0, screen=None, must=()):
         if not box:
             return bare
         x0, x1, z0, z1 = box
-    if style == 'Lush / Organic':
+    corner = 0.0
+    if fuller:
+        # A soft rectangle: the oval's informal curve at the corners, but the corners are lawn, not beds the
+        # budget can't plant (the 3D view gives its edge the same hand-cut wobble as the oval's)
+        lawn = ('rect', x0, x1, z0, z1)
+        corner = round(min(FULLER_CORNER, FULLER_CORNER_SHARE * min(x1 - x0, z1 - z0)), 3)
+        entry_x, entry_z = (x0 + x1) / 2, z1
+    elif style == 'Lush / Organic':
         # An organic oval, a little off-centre (seeded), so the corners become deep, generous beds
         rng = random.Random(f'plan|{seed}')
         rx, rz = (x1 - x0) / 2, (z1 - z0) / 2
@@ -620,7 +697,7 @@ def garden_plan(style, site, specs=(), seed=0, screen=None, must=()):
                              [entry_z + (L - entry_z) * k / 8 for k in range(1, 8)]):
             entry = None
     plan = GardenPlan(lawn=lawn, entry=entry, back=back, side=side, front=front,
-                      outline=shape, house_walls=site.rules.house_walls)
+                      outline=shape, house_walls=site.rules.house_walls, corner=corner, layout=layout)
     return replace(plan, paths=tuple(leg for gx, gz, edge in entries for leg in _walk(plan, gx, gz, edge, W, L)))
 
 
@@ -1530,6 +1607,15 @@ _REASONING = {
                       "the low ones spilling softly onto its edge.",
 }
 
+_LAWN_GARDEN_REASONING = {
+    'Symmetrical': "A formal lawn garden on one centre line: lawn over the yard, matching plants mirrored either side "
+                   "in neat beds of their own, and a specimen plant at the far end where the eye lands.",
+    'Minimalist': "A calm lawn garden: open grass with a few sculptural plants and blocks of one plant set into it, "
+                  "each in a clean mulched bed. Few kinds, and the space left open on purpose.",
+    'Lush / Organic': "A lawn garden: grass right round the planting, with the plants gathered in generous groups "
+                      "along the back and the house, each group in its own softly curved mulched bed.",
+}
+
 _COURTYARD_REASONING = {
     'Symmetrical': "A formal, mirrored layout: tall plants frame the back, matching pairs line the middle, "
                    "and a low border finishes the front.",
@@ -1549,6 +1635,8 @@ def _seat_spot(style, layout, rng):
         x = site.width * rng.choice([0.3, 0.7])   # a third, like the focal plant
     elif lawn and lawn[0] == 'ellipse':
         x = lawn[1]
+    elif lawn and layout.plan.corner:   # Lush's soft rectangle: in line with it and its entry, like the oval
+        x = (lawn[1] + lawn[2]) / 2
     else:
         x = site.width * rng.uniform(0.3, 0.7)
     return x, site.length * SEAT_DEPTH
@@ -1849,15 +1937,16 @@ def plant_screens(layout, specs, plant_budget, preferred, rng):
 
 
 def generate(style, specs, site, plant_budget, preferred_ids=(), seed=0, features=(), max_plants=MAX_PLANTS,
-             quantities=None):
+             quantities=None, layout='normal'):
     """A complete layout for one style. Returns {design_name, reasoning, plants, feature_notes}.
     features: [(feature spec, quantity)], placed before any plant. max_plants: e.g. low_care_cap().
     quantities: {plant id: how many} the customer asked for — placed right after the features, exactly that many
-    where space, stock and budget allow (place_quantities); the style then fills the beds with the other plants."""
+    where space, stock and budget allow (place_quantities); the style then fills the beds with the other plants.
+    layout: the bed layout (LAYOUTS; garden_ai picks it for the budget)."""
     rng = random.Random(f'{style}|{seed}')
     preferred = {str(p) for p in preferred_ids}
     plan = garden_plan(style, site, specs, seed, screen=screen_row(specs, quantities),
-                       must=tall_picks(specs, preferred, quantities, style))
+                       must=tall_picks(specs, preferred, quantities, style), layout=layout)
     layout = Layout(site, list(specs) + [f for f, _ in features], plan, max_plants)
     # What the customer asked for comes first, in every style: their amounts of a plant (they need bed room, so
     # before the features' stones take it), then their seats and rocks
@@ -1895,7 +1984,8 @@ def generate(style, specs, site, plant_budget, preferred_ids=(), seed=0, feature
             _fill(layout, rest, plant_budget, preferred, rng, ['mid', 'low'], attempts=40, style=style)
     return {
         'design_name': style,
-        'reasoning': (_REASONING if plan.lawn else _COURTYARD_REASONING)[style],
+        'reasoning': (_LAWN_GARDEN_REASONING if plan.layout == LAWN_GARDEN else
+                      _REASONING if plan.lawn else _COURTYARD_REASONING)[style],
         'plants': layout.plants,
         'budget_note': budget_note(layout, specs, plant_budget, style),
         'feature_notes': feature_notes,
@@ -2142,6 +2232,9 @@ def budget_note(layout, specs, plant_budget, style=None):
     if layout.max_plants < MAX_PLANTS and layout.plant_count() >= layout.max_plants - 1:
         return ('You asked for a low-maintenance garden, so the beds are planted more sparingly (less to prune and '
                 'water). The rest of the budget could go to larger specimens, mulch or edging.')
+    if layout.plan.layout == LAWN_GARDEN:
+        return ('Your lawn garden is fully planted at healthy spacing before the budget is used up: we keep the lawn '
+                'the main thing rather than add more beds.')
     if layout.plan.lawn:
         return ('The planting beds are full with healthy spacing before the plant budget is used up; we keep the '
                 'middle open as lawn. The rest could go to turf, larger specimens, edging or lighting; our team can advise.')
@@ -2154,16 +2247,17 @@ def budget_note(layout, specs, plant_budget, style=None):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def repair(plants, specs, site, plant_budget, preferred_ids=(), seed=0, features=(), style='Lush / Organic',
-           max_plants=MAX_PLANTS):
+           max_plants=MAX_PLANTS, plan=None):
     """
     Make an AI layout satisfy every rule, changing as little as possible.
     Garden features are placed first exactly as generate() would for this style and seed (the AI
     was told where), so the AI's plants are moved off them. AI entries that aren't plants are ignored.
     Returns (plants, adjustments) where adjustments are short customer-facing notes.
+    plan: the plan the AI was given (garden_ai: the layout chosen for the budget); default the style's own.
     """
     rng = random.Random(f'repair|{seed}')
     by_id = {s.id: s for s in specs if s.is_plant}
-    plan = garden_plan(style, site, specs, seed)
+    plan = plan or garden_plan(style, site, specs, seed)
     layout = Layout(site, list(specs) + [f for f, _ in features], plan, max_plants)
     feature_notes = place_features(layout, features, plant_budget, style, seed) if features else []
     if site.rules.screens:

@@ -45,6 +45,11 @@ def _request(method, path, payload=None):
     secret = settings.PAYMONGO_SECRET_KEY
     if not secret:
         raise PayMongoError('Online payment is not configured (PAYMONGO_SECRET_KEY is missing).')
+    if not secret.startswith('sk_'):
+        # A public key (pk_…) reads but can't create checkouts ("Public keys are not allowed"): say so plainly
+        logger.error('PAYMONGO_SECRET_KEY is not a secret key (it should start with sk_test_ or sk_live_).')
+        raise PayMongoError('Online payment is not set up correctly yet (the payment key is wrong). '
+                            'Please choose another way to pay, or contact us.')
     try:
         res = requests.request(method, f'{API_BASE}{path}', json=payload,
                                auth=(secret, ''), timeout=TIMEOUT)

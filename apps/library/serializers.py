@@ -446,7 +446,7 @@ class ServiceBookingSerializer(serializers.ModelSerializer):
             'design', 'design_details', 'clock_out_photo_url',
             'milestones', 'progress_pct', 'staff_notes',
             'project_milestones', 'tracker', 'sign_off_blockers', 'materials', 'design_review', 'crew_on_way_at', 'crew_arrived_at',
-            'finished_at', 'created_at', 'updated_at',
+            'finished_at', 'cancel_reason', 'cancelled_at', 'created_at', 'updated_at',
         ]
         read_only_fields = [
             'id', 'user', 'customer_name', 'customer_email',
@@ -454,6 +454,9 @@ class ServiceBookingSerializer(serializers.ModelSerializer):
             'crew_on_way_at', 'crew_arrived_at', 'service_address', 'site_lat', 'site_lng', 'address_detail',
             'design_details', 'clock_out_photo_url', 'tracker',
             'finished_at',   # set by sign-off (ServiceBooking.save), never by the client
+            # Only through PATCH bookings/:id/update_status/ (its role rules, sign-off checks, notifications and
+            # log); a plain edit could otherwise mark a job Finished, crew included. New bookings start Pending.
+            'status', 'cancel_reason', 'cancelled_at',
         ]
 
     def get_design_review(self, obj):
@@ -690,6 +693,14 @@ class ManageUserSerializer(serializers.ModelSerializer):
             return obj.staff_profile.role
         except Exception:
             return None
+
+    def validate_email(self, value):
+        # One account per email, as in My account: "Forgot password" finds accounts by it
+        from .account import email_taken
+        value = (value or '').strip()
+        if value and email_taken(value, self.instance):
+            raise serializers.ValidationError('Another account already uses this email.')
+        return value
 
     def to_representation(self, instance):
         ret = super().to_representation(instance)

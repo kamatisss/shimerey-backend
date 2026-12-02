@@ -166,7 +166,9 @@ def _site_plan(design, rows, items_by_id, width, max_height, font, bold):
                           fillColor=lawn_green, strokeColor=None))
         else:
             x0, x1, z0, z1 = (_num(g.get(k)) for k in ('x0', 'x1', 'z0', 'z1'))
-            d.add(Rect(X(x0), Y(z1), (x1 - x0) * scale, (z1 - z0) * scale, fillColor=lawn_green, strokeColor=None))
+            r = _num(g.get('r')) * scale   # a rounded lawn's corners (0: square)
+            d.add(Rect(X(x0), Y(z1), (x1 - x0) * scale, (z1 - z0) * scale, rx=r, ry=r,
+                       fillColor=lawn_green, strokeColor=None))
         e = plan.get('entry') if isinstance(plan.get('entry'), dict) else None
         if e:
             x0, x1, z0, z1 = (_num(e.get(k)) for k in ('x0', 'x1', 'z0', 'z1'))

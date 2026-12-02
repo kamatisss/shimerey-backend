@@ -41,10 +41,11 @@ from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 from rest_framework.views import APIView
 
 from . import layout_engine as engine
+from . import plant_beds
 from .models import InventoryItem, LayoutGenerationLog, PricingSettings
 from .pricing import (
-    EXISTING, MAKEOVER, SCOPES, fixed_costs, installed_price, is_small_stone, plant_budget_from_all_in, plants_only_estimate,
-    project_estimate,
+    EXISTING, MAKEOVER, SCOPES, SPECIMEN, fixed_costs, installed_price, is_small_stone, labour_rate, layer_for, layer_of,
+    line_key, offers_specimen, plant_budget_from_all_in, plants_only_estimate, project_estimate,
 )
 from .utils import scan_image_objects, scan_image_zones
 from . import groundcover as gcover, site_survey, sun_map
@@ -54,6 +55,14 @@ logger = logging.getLogger(__name__)
 GRID_COLS = GRID_ROWS = engine.GRID
 GEMINI_TIMEOUT_MS = 20_000
 AI_STYLE = 'Lush / Organic'          # the one design Gemini makes
+
+# The bed layout a lawn garden is placed as may plant at most this share less than the biggest one (3b)
+LAYOUT_SPEND_SLACK = 0.03
+# What the customer is told about the garden's layout (layout_engine.LAWN_GARDEN: every design since 2026-12-01)
+_LAYOUT_NOTES = {
+    engine.LAWN_GARDEN: 'A lawn garden: grass covers the yard and each plant or group sits in its own mulched bed, cut '
+                        'for it as it establishes. Widen the bed edge as the plants grow, so the mower never meets a stem.',
+}
 _CACHE_TTL = 300                     # identical requests within 5 min reuse the result
 _BREAKER_KEY = 'gemini_breaker'
 
@@ -166,7 +175,7 @@ def _system_instruction(specs, keep_clear_cells, has_features=False, lawn_cells=
         "around the edges and an open lawn in the middle. Use the user's budget well — treat it as a TARGET, "
         "not a ceiling; aim for at least 75% of it without going over — but fill the BEDS, never the lawn.\n\n"
         "Generate ONE lush, organic garden layout: layered planting, drifts of the same plant, a tall back "
-        "screen and a dense low border, all in the beds around an oval lawn.\n"
+        "screen and a dense low border, all in the beds around the open lawn (its cells are listed below).\n"
         f"Use integer grid indices: gx 0..{GRID_COLS - 1} (left → right), gz 0..{GRID_ROWS - 1} where "
         "gz 0 is the BACK of the garden (furthest from the viewer) and gz 19 the FRONT. Tall plants (2.5 m+ "
         f"fully grown) go in the back half only (gz 0..{GRID_ROWS // 2 - 1}); low plants towards the front.\n"
@@ -264,7 +273,8 @@ def _price(design, items_by_id, area_sqm, ps, installed=True, lawn_sqm=0.0, new_
     counts = {}
     for p in design['plants']:
         if not p.get('is_existing'):
-            counts[p['plant_id']] = counts.get(p['plant_id'], 0) + 1
+            key = line_key(p['plant_id'], p.get('size') or '')   # a specimen-size plant is its own line (pricing.py)
+            counts[key] = counts.get(key, 0) + 1
     for g in design.get('groundcover') or []:   # groundcover: m² covered (priced per m²)
         counts[g['plant_id']] = counts.get(g['plant_id'], 0) + int(g['area_sqm'])
     est = (project_estimate(counts, items_by_id, area_sqm, ps, lawn_sqm, new_lawn, scope) if installed
@@ -276,6 +286,95 @@ def _price(design, items_by_id, area_sqm, ps, installed=True, lawn_sqm=0.0, new_
     design['plant_breakdown'] = est['plant_breakdown']
     design['cost_estimate'] = est  # saved with the design when booked (includes the rates used)
     return design
+
+
+SPECIMEN_FROM = 0.10   # a design leaving more than this share of its plant budget unspent gets specimen sizes
+
+
+def _specimen_upgrade(design, plant_budget, specs_by_id, items_by_id, prices, ps, scope):
+    """A budget bigger than the beds can hold (they're full at healthy spacing): plant the trees and shrubs that
+    shape the garden as SPECIMENS — bigger, older nursery stock (InventoryItem.specimen_price / specimen_height), so the
+    garden looks established on day one. Focal specimens first, then structure plants, then the tallest; every plant
+    of a species together (mirrored pairs and drifts stay matched); a species only when all of it fits in what's left;
+    the low border stays standard (it fills in within months). Installed jobs only (our crew plants specimens).
+    Marks the plants {'size': 'specimen'} and returns the customer's note, or None."""
+    plants = [p for p in design['plants'] if not p.get('is_existing')]
+    spent = sum(prices.get(str(p['plant_id']), 0) for p in plants)
+    left = plant_budget - spent
+    if plant_budget <= 0 or left <= SPECIMEN_FROM * plant_budget:
+        return None
+    groups = {}
+    for p in plants:
+        pid = str(p['plant_id'])
+        spec, item = specs_by_id.get(pid), items_by_id.get(pid)
+        if spec is None or not spec.is_plant or spec.layer == 'low' or item is None or not offers_specimen(item):
+            continue
+        groups.setdefault(pid, []).append(p)
+
+    def extra(item):   # one plant's installed cost, specimen less standard (nursery price and its labour class)
+        return int(item.specimen_price - item.unit_price
+                   + labour_rate(ps, layer_for(item, SPECIMEN)) - labour_rate(ps, layer_of(item)))
+
+    rank = {'specimen': 0, 'structure': 1}
+    upgraded = []
+    for pid in sorted(groups, key=lambda k: (rank.get(specs_by_id[k].role, 2), -specs_by_id[k].grown, k)):
+        item = items_by_id[pid]
+        cost = extra(item) * len(groups[pid])
+        if 0 < cost <= left:
+            for p in groups[pid]:
+                p['size'] = SPECIMEN
+            left -= cost
+            upgraded.append((item, len(groups[pid])))
+    if not upgraded:
+        return None
+    if plant_budget - left >= engine.BUDGET_FLOOR * plant_budget:
+        design['budget_note'] = None   # the budget is used now
+    names = [f"the {item.name} ({float(item.specimen_height):g} m at planting)" for item, _ in upgraded]
+    listed = ', '.join(names[:-1]) + (' and ' if len(names) > 1 else '') + names[-1]
+    return (f"Your budget is more than these beds hold at healthy spacing, so we plant {listed} at specimen size: "
+            "bigger, more mature plants that make the garden look established from day one.")
+
+
+# A design that leaves at least this share of the budget (and UPGRADE_MIN pesos) unspent is "fully planted": the
+# lawn garden holds what it holds, so the customer is told so and offered what a landscaper would add next
+UPGRADE_FROM = 0.10
+UPGRADE_MIN = 1000
+# How the engine's "planted full before the budget ran out" notes begin (layout_engine budget notes): a lawn garden's
+# and a design with its own lawn shape's. With the customer's own picks these are explained in their terms instead.
+FULL_NOTES = ('Your lawn garden is fully planted', 'The planting beds are full')
+FEATURE_MIN = 200   # ₱: a garden feature worth suggesting on its own (cheaper ones are stones sold by the piece)
+
+
+def _upgrades(design, ps, installed, scope, items_by_id, feature_pool):
+    """What the money a fully planted design leaves could add, for the customer to choose (never added for them):
+    bed edging round a lawn garden's beds (only while the office prices it), bigger plants where the catalog sells
+    specimens (installed jobs), and garden features in stock that the design doesn't have yet.
+    feature_pool: [(InventoryItem, installed or catalog price)] → [{kind, …}]"""
+    out = []
+    plan = design.get('garden_plan') or {}
+    edge = float(plan.get('edge_m') or 0)
+    if installed and ps.edging_per_m > 0 and plan.get('layout') == engine.LAWN_GARDEN and edge >= 1:
+        out.append({'kind': 'edging', 'metres': round(edge, 1), 'per_m': float(ps.edging_per_m),
+                    'cost': int(round(_all_in(float(ps.edging_per_m) * edge, ps)))})
+    if installed:
+        bigger = sum(1 for p in design['plants'] if not p.get('is_existing') and p.get('size') != SPECIMEN
+                     and str(p.get('plant_id')) in items_by_id and offers_specimen(items_by_id[str(p['plant_id'])])
+                     and layer_of(items_by_id[str(p['plant_id'])]) != 'low')
+        if bigger:
+            out.append({'kind': 'specimen', 'count': bigger})
+    # Features that fit the money left, the ones that change the garden first: a seat, then the larger rocks. Small
+    # stones sold by the piece (under FEATURE_MIN) are a finishing material, named only when nothing else fits.
+    used = {str(p.get('plant_id')) for p in design['plants']}
+    cost = (lambda price: _all_in(price, ps)) if installed else float
+    left = float(design.get('room_left') or 0)
+    extra = [(i, price) for i, price in feature_pool if str(i.id) not in used and cost(price) <= left]
+    extra = [t for t in extra if t[1] >= FEATURE_MIN] or extra
+    if extra:
+        extra.sort(key=lambda t: (t[0].category != 'furniture', -t[1], t[0].name))
+        shown = extra[:3]
+        out.append({'kind': 'features', 'names': [i.name for i, _ in shown], 'more': max(0, len(extra) - 3),
+                    'from': int(round(min(cost(price) for _, price in shown)))})
+    return out
 
 
 def _all_in(amount, ps):
@@ -370,11 +469,12 @@ def _parse_plant_qty(value, preferred):
     return out
 
 
-def _feature_cells(specs, site, plant_budget, seed, features):
-    """Grid cells the features of the AI design will take (seat pads, walkway, rocks) — for the prompt."""
+def _feature_cells(specs, site, plant_budget, seed, features, plan=None):
+    """Grid cells the features of the AI design will take (seat pads, walkway, rocks) — for the prompt.
+    plan: the AI design's plan (the bed layout chosen for the budget); default the style's normal one."""
     if not features:
         return set()
-    layout = engine.Layout(site, list(specs) + [f for f, _ in features], engine.garden_plan(AI_STYLE, site, specs, seed))
+    layout = engine.Layout(site, list(specs) + [f for f, _ in features], plan or engine.garden_plan(AI_STYLE, site, specs, seed))
     engine.place_features(layout, features, plant_budget, AI_STYLE, seed)
     cells = set()
     for p in layout.plants:
@@ -630,13 +730,22 @@ class GenerateLayoutsView(APIView):
         selection_notes += condition_notes
 
         # Each style's beds and lawn: the lawn is priced as turf (or left alone), the beds get soil & mulch,
-        # and a low-maintenance garden plants the beds more sparingly
-        plans = {style: engine.garden_plan(style, engine.Site(lot_w, lot_l), specs, seed,
-                                           screen=engine.screen_row(specs, plant_qty),
-                                           must=engine.tall_picks(specs, preferred, plant_qty, style)) for style in engine.STYLES}
+        # and a low-maintenance garden plants the beds more sparingly. Planned on the customer's own yard (its
+        # shape and doors), exactly as the designs are, so the lawn on the quote is the lawn drawn. (Step 4 may
+        # pick a smaller bed layout for the budget; these are the styles' normal ones.)
+        site_rules = site_survey.rules(survey, lot_w, lot_l)
+        plan_site = engine.Site(lot_w, lot_l, (), site_rules)
+
+        def plan_for(style, layout='normal', on=plan_site):
+            return engine.garden_plan(style, on, specs, seed, screen=engine.screen_row(specs, plant_qty),
+                                      must=engine.tall_picks(specs, preferred, plant_qty, style), layout=layout)
+
+        def cap_for(plan, on=plan_site):
+            return engine.low_care_cap(on, plan) if maintenance == 'low' else engine.MAX_PLANTS
+
+        plans = {style: plan_for(style) for style in engine.STYLES}
         lawns = {style: plans[style].lawn_area() if installed else 0.0 for style in engine.STYLES}
-        caps = {style: engine.low_care_cap(engine.Site(lot_w, lot_l), plans[style]) if maintenance == 'low'
-                else engine.MAX_PLANTS for style in engine.STYLES}
+        caps = {style: cap_for(plans[style]) for style in engine.STYLES}
 
         # Out-of-stock features drop out here (and are reported by the engine as left out)
         features = [(f, feature_qty[f.id]) for f in fspecs]
@@ -676,28 +785,50 @@ class GenerateLayoutsView(APIView):
             if to_plants(budget_max, lawns[AI_STYLE]) < max(5, int(area / 15)) * cheapest:
                 budget_warning = ('Budget may be too tight for an area of this size. '
                                   'Consider increasing your budget or choosing low-cost flora.')
-        plant_budgets = {style: to_plants(t, lawns[style]) for style, t in targets.items()}
         # What the customer asked for by name — amounts of a plant, seats and rocks — is in every design: its
         # installed cost is the least each design's plants get, even past the budget (and the design says so)
         by_spec = {s.id: s for s in specs if s.is_plant}
         asked = int(sum(by_spec[k].price * q for k, q in plant_qty.items() if k in by_spec)
                     + sum(f.price * q for f, q in features))
-        over_notes = {}
-        for style in engine.STYLES:
-            if asked > plant_budgets[style]:
-                over_notes[style] = (f"The plants and features you asked for come to ₱{asked:,} installed, more than this "
-                                     "budget leaves after the site work, so this design goes over your budget to include them.")
-                plant_budgets[style] = asked
-        gc_sun, gc_shade = gcover.items_for(catalog_items, picked_gc) if groundcover_on else (None, None)
-        gc_plan = {}   # style → (bed m², m² to cover)
-        if gc_sun is not None:
-            unit = max(installed_price(ps, i, scope) if installed else int(i.unit_price)
-                       for i in {gc_sun, gc_shade} if i is not None)
-            for style in engine.STYLES:
-                beds = gcover.bed_area(area, plans[style], survey)
-                cover, cost = gcover.reserve(beds, unit, max(0, plant_budgets[style] - asked))   # after their asks
-                gc_plan[style] = (beds, cover)
-                plant_budgets[style] -= cost
+        # No groundcover in AI designs any more (2026-12-01): every design is a lawn garden with mulched beds (3b).
+        # (groundcover.py stays for designs saved before; a groundcover the customer picks is simply left out.)
+        gc_sun, gc_shade = None, None
+        gc_unit = (max(installed_price(ps, i, scope) if installed else int(i.unit_price)
+                       for i in {gc_sun, gc_shade} if i is not None) if gc_sun is not None else 0)
+
+        def money_for(style, plan):
+            """A style's money on this plan: (plant budget, over-budget note or None, (bed m², groundcover m², its cost)).
+            The lawn and the beds are priced from this plan, so each bed layout gets its own sums.
+            A lawn garden's lawn is known only once its plants are placed (the yard less their beds): its plants get
+            what is left at either end (the placing beds' lawn, or lawn over the whole yard), so the final quote
+            never comes out over the budget, and no groundcover."""
+            if plan.layout == engine.LAWN_GARDEN:
+                budget = (min(to_plants(targets[style], plan.lawn_area()), to_plants(targets[style], area))
+                          if installed else to_plants(targets[style]))
+                note = None
+                if asked > budget:
+                    note = (f"The plants and features you asked for come to ₱{asked:,} installed, more than this "
+                            "budget leaves after the site work, so this design goes over your budget to include them.")
+                    budget = asked
+                return budget, note, (0.0, 0.0, 0)
+            budget = to_plants(targets[style], plan.lawn_area() if installed else 0.0)
+            note = None
+            if asked > budget:
+                note = (f"The plants and features you asked for come to ₱{asked:,} installed, more than this "
+                        "budget leaves after the site work, so this design goes over your budget to include them.")
+                budget = asked
+            gc = (0.0, 0.0, 0)
+            if gc_sun is not None:
+                beds = gcover.bed_area(area, plan, survey)
+                cover, cost = gcover.reserve(beds, gc_unit, max(0, budget - asked))   # after their asks
+                gc = (beds, cover, cost)
+                budget -= cost
+            return budget, note, gc
+
+        money = {style: money_for(style, plans[style]) for style in engine.STYLES}
+        plant_budgets = {style: m[0] for style, m in money.items()}
+        over_notes = {style: m[1] for style, m in money.items() if m[1]}
+        gc_plan = {style: m[2][:2] for style, m in money.items()} if gc_sun is not None else {}   # style → (bed m², m² to cover)
 
         # 1b. Botanical compatibility audit for preferred flora selections
         from .compatibility import evaluate_plant_compatibility, format_compatibility_prompt_note
@@ -724,7 +855,7 @@ class GenerateLayoutsView(APIView):
         keep_clear = engine.zone_cells([z['zone'] for z in detected])
         # The engine checks the marked areas, trees, gates, screens and views exactly (SiteRules); Gemini, which
         # thinks in grid cells, gets the cells they cover
-        site = engine.Site(lot_w, lot_l, keep_clear, site_survey.rules(survey, lot_w, lot_l))
+        site = engine.Site(lot_w, lot_l, keep_clear, site_rules)
         if site.rules.sun:
             share = sun_map.summary(site.rules.sun)
             selection_notes = selection_notes + [
@@ -757,11 +888,57 @@ class GenerateLayoutsView(APIView):
                                       "or keep refining your favourite in the 3D Studio."},
                             status=status.HTTP_429_TOO_MANY_REQUESTS)
 
+        # 3b. Every design is a lawn garden (2026-12-01, the user's call: no groundcover, no lawn shapes): lawn over
+        # the whole yard and each plant or group in its own mulched bed (plant_beds.py). The plants are placed as in
+        # one of the style's bed layouts: of those whose beds stay within engine.LAWN_GARDEN_MAX_BEDS of the yard
+        # (a bigger budget buys bigger plants, 4a, not more mulch), the
+        # fullest planting, and among plantings within LAYOUT_SPEND_SLACK of it the one with the smallest beds (a
+        # small budget's plants stand in groups along the back and the house instead of dotted over the lawn).
+        # If every layout's beds are bigger, the one with the smallest beds. Small courtyards (no lawn: planted
+        # freely) are unchanged.
+        prices = {s.id: s.price for s in specs}
+        prices.update({f.id: f.price for f, _ in features})
+        tried = {}   # style → the chosen candidate
+
+        def candidate(style, layout):
+            plan = plan_for(style, layout, on=site)
+            budget, note, gc = money_for(style, plan)
+            cap = cap_for(plan, on=site)
+            d = engine.generate(style, specs, site, budget, preferred, seed, features, cap, plant_qty, layout=layout)
+            spent = sum(prices.get(str(p['plant_id']), 0) for p in d['plants'])
+            beds = plant_beds.design_bed_area(d['plants'], items_by_id, lot_w, lot_l, site_rules.outline,
+                                              spacing) if plan.lawn else 0.0
+            return {'layout': plan.layout, 'plan': plan, 'budget': budget, 'over_note': note, 'cap': cap,
+                    'design': d, 'spent': spent, 'beds': beds}
+
+        spacing = {s.id: s.spacing for s in specs}
+        for style in engine.STYLES:
+            best = candidate(style, f'{engine.LAWN_GARDEN}/normal')
+            if best['plan'].lawn:
+                tried_all = [best] + [candidate(style, f'{engine.LAWN_GARDEN}/{layout}')
+                                      for layout in engine.layouts_for(style, site)[1:]]
+                fits = ([c for c in tried_all if c['beds'] <= engine.LAWN_GARDEN_MAX_BEDS * area]
+                        or [min(tried_all, key=lambda c: c['beds'])])
+                top = max(c['spent'] for c in fits)
+                best = min((c for c in fits if c['spent'] >= top * (1 - LAYOUT_SPEND_SLACK)), key=lambda c: c['beds'])
+            tried[style] = best
+            plans[style] = best['plan']
+            lawns[style] = best['plan'].lawn_area() if installed else 0.0
+            plant_budgets[style], caps[style] = best['budget'], best['cap']
+            over_notes.pop(style, None)
+            if best['over_note']:
+                over_notes[style] = best['over_note']
+
+        def engine_design(style):
+            d = tried[style]['design']
+            notes = selection_notes + d['feature_notes'] + ([_LAYOUT_NOTES[d['garden_plan'].get('layout')]]
+                                                            if d['garden_plan'].get('layout') in _LAYOUT_NOTES else [])
+            return {**d, 'source': 'engine', 'adjustments': notes}
+
         # 4. Engine designs (always) …
         designs = {}
         for style in ('Symmetrical', 'Minimalist'):
-            d = engine.generate(style, specs, site, plant_budgets[style], preferred, seed, features, caps[style], plant_qty)
-            designs[style] = {**d, 'source': 'engine', 'adjustments': selection_notes + d['feature_notes']}
+            designs[style] = engine_design(style)
 
         # … and the AI signature design when everything allows it. Exact amounts are the engine's job (the AI
         # can't be held to them), so with amounts set all three designs are the engine's.
@@ -770,8 +947,8 @@ class GenerateLayoutsView(APIView):
         adjustments = 0
         if ai_status == 'ok':
             try:
-                taken = _feature_cells(specs, site, plant_budgets[AI_STYLE], seed, features)
-                plan = engine.garden_plan(AI_STYLE, site, specs, seed)
+                plan = plans[AI_STYLE]   # the bed layout chosen for the budget (3b): the AI plants that plan
+                taken = _feature_cells(specs, site, plant_budgets[AI_STYLE], seed, features, plan)
                 raw = call_gemini(gemini_api_key(), _system_instruction(specs, keep_clear | survey_cells | taken, bool(features),
                                                                         _lawn_cells(plan, site) - keep_clear - survey_cells - taken),
                                   _user_prompt(specs, catalog_items, plant_budgets[AI_STYLE], lot_w, lot_l, preferred,
@@ -780,26 +957,36 @@ class GenerateLayoutsView(APIView):
                                                + _conditions_note(sun, maintenance, caps[AI_STYLE])))
                 plants = expand_grid_coords(raw.get('plants') or [], lot_w, lot_l)
                 fixed, notes = engine.repair(plants, specs, site, plant_budgets[AI_STYLE], preferred, seed,
-                                             features, AI_STYLE, caps[AI_STYLE])
+                                             features, AI_STYLE, caps[AI_STYLE], plan=plan)
                 adjustments = len(notes)
+                layout_note = [_LAYOUT_NOTES[plan.layout]] if plan.layout in _LAYOUT_NOTES else []
                 designs[AI_STYLE] = {
                     'design_name': AI_STYLE, 'reasoning': raw.get('reasoning', ''), 'plants': fixed,
-                    'source': 'ai', 'adjustments': selection_notes + notes, 'budget_note': None,
+                    'source': 'ai', 'adjustments': selection_notes + notes + layout_note, 'budget_note': None,
                     'garden_plan': plan.to_dict(),
                 }
             except Exception as e:  # noqa: BLE001
                 ai_status = trip_breaker(e)
                 ai_status = 'quota' if ai_status == 'quota' else 'error'
         if AI_STYLE not in designs:
-            d = engine.generate(AI_STYLE, specs, site, plant_budgets[AI_STYLE], preferred, seed, features, caps[AI_STYLE],
-                                plant_qty)
-            designs[AI_STYLE] = {**d, 'source': 'engine', 'adjustments': selection_notes + d['feature_notes']}
+            designs[AI_STYLE] = engine_design(AI_STYLE)
 
         if preferred:
             for d in designs.values():
                 if (d.get('budget_note') or '').startswith('Limited stock'):
                     d['budget_note'] = ('We used all the stock of the plants you chose. Add more plants to your '
                                         'selection for a fuller design, or our team can source more.')
+
+        # 4a. More budget than the full beds can take: the garden's trees and shrubs at specimen size (installed jobs;
+        # not when the customer's own asks already take the budget past its limit)
+        if installed:
+            spec_map = {s.id: s for s in specs}
+            for style, d in designs.items():
+                if style in over_notes:
+                    continue
+                line = _specimen_upgrade(d, plant_budgets[style], spec_map, items_by_id, prices, ps, scope)
+                if line:
+                    d['adjustments'] = list(d.get('adjustments') or []) + [line]
 
         # 4b. Groundcover over each design's beds: the shade one under the crowns of tall plants and kept trees
         if gc_plan:
@@ -813,8 +1000,28 @@ class GenerateLayoutsView(APIView):
                 if line:
                     d['adjustments'] = list(d.get('adjustments') or []) + [line]
 
+        # 4c. A lawn garden's lawn: the yard less the beds round its final plants (as the 3D view draws them) and the
+        # hard ground the customer marked
+        clear = sum(max(0.0, i['x1'] - i['x0']) * max(0.0, i['z1'] - i['z0'])
+                    for i in (survey or {}).get('items', []) if i.get('kind') == 'clear')
+        for style, d in designs.items():
+            gp = d.get('garden_plan') or {}
+            if gp.get('layout') != engine.LAWN_GARDEN:
+                continue
+            outline = [(pt['x'], pt['z']) for pt in gp.get('outline') or []] or None
+            beds, edge = plant_beds.design_bed_area(d['plants'], items_by_id, lot_w, lot_l, outline,
+                                                    {s.id: s.spacing for s in specs}, edge=True)
+            lawn = round(max(0.0, area - beds - clear), 1)
+            d['garden_plan'] = {**gp, 'lawn_area': lawn, 'bed_area': round(beds, 1), 'edge_m': edge}
+            lawns[style] = lawn if installed else 0.0
+            d['groundcover'] = []
+
         # 5. Price everything from the real price list, add the hidden obstacle markers
         markers = _existing_markers(detected, lot_w, lot_l) + site_survey.existing_markers(survey)
+        # Garden features in stock (with a 3D model), for a fully planted design's upgrades
+        feature_pool = [(i, installed_price(ps, i, scope) if installed else int(i.unit_price))
+                        for i in InventoryItem.objects.filter(category__in=FEATURE_CATEGORIES, is_active=True,
+                                                              stock_quantity__gt=0, unit_price__gt=0).exclude(model_file='')]
         ordered = []
         for style in engine.STYLES:
             design = _price(designs[style], items_by_id, area, ps, installed, lawns[style], new_lawn, scope)
@@ -822,14 +1029,19 @@ class GenerateLayoutsView(APIView):
             if style in over_notes:
                 design['adjustments'] = [over_notes[style]] + list(design.get('adjustments') or [])
             design['budget_use'] = round(design['total_cost'] / targets[style], 2) if targets[style] else None
-            if preferred and (design.get('budget_note') or '').startswith('The planting beds are full'):
+            # Fully planted with money to spare: say so, and what it could add (the customer chooses)
+            left = targets[style] - design['total_cost']
+            if style not in over_notes and left >= max(UPGRADE_MIN, UPGRADE_FROM * targets[style]):
+                design['room_left'] = int(left)
+                design['upgrades'] = _upgrades(design, ps, installed, scope, items_by_id, feature_pool)
+            if preferred and (design.get('budget_note') or '').startswith(FULL_NOTES):
                 # The customer's own picks are what's limiting: say which, what the full beds cost, and what helps
                 names = sorted({items_by_id[s.id].name for s in specs if s.is_plant and s.id in items_by_id})
                 listed = ', '.join(names[:3]) + (f' and {len(names) - 3} more' if len(names) > 3 else '')
                 design['budget_note'] = (
                     f"Your chosen plants ({listed}) fill the planting beds at healthy spacing for "
                     f"₱{design['total_cost']:,.0f}, so the rest of your ₱{targets[style]:,.0f} isn't needed. "
-                    "To use more of it, add taller or feature plants (they take the back of the beds), "
+                    "To use more of it, add taller or feature plants (each one fills more of the garden), "
                     "or garden features such as benches and rocks.")
             design['plants'] = design['plants'] + markers
             ordered.append(design)

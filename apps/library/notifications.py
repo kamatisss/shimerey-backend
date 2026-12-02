@@ -24,7 +24,8 @@ work queues stay the to-do list; this is the tap on the shoulder.
       order_placed (COD), order_paid (online), order_packed (in-app only), order_on_the_way,
       order_delivered, order_cancelled, order_expired (unpaid online order released), order_refunded
     Bookings: booking_received, booking_confirmed, crew_assigned (in-app), booking_rescheduled,
-      booking_cancelled, booking_finished, crew_on_the_way, crew_arrived
+      booking_cancelled, booking_finished, crew_on_the_way, crew_arrived, booking_reopened,
+      booking_changed (the office corrected the address)
     Money: payment_receipt (online or recorded by the office), payment_request_withdrawn
     (+ payment_request, portfolio_consent, review_reply, design_sent from their own modules)
 
@@ -349,9 +350,19 @@ def crew_changed(booking, added, removed):
                link=MY_BOOKINGS)
 
 
-def booking_rescheduled(booking, old_date, by_customer=False):
-    msg = (f'Booking #{booking.id} ({_service(booking)}) moved from {_fmt_date(old_date)} '
-           f'to {_fmt_date(booking.scheduled_date)}.')
+TIME_WORDS = {'anytime': 'any time', 'morning': 'the morning (8AM–12PM)', 'afternoon': 'the afternoon (1PM–5PM)'}
+
+
+def booking_rescheduled(booking, old_date, by_customer=False, old_time=None, reason=''):
+    """The date (and/or time) moved. The office says why; the customer's own move needs no reason."""
+    time_changed = old_time is not None and old_time != booking.preferred_time
+    new_time = TIME_WORDS.get(booking.preferred_time, booking.preferred_time or 'any time')
+    if old_date != booking.scheduled_date:
+        msg = (f'Booking #{booking.id} ({_service(booking)}) moved from {_fmt_date(old_date)} to '
+               f'{_fmt_date(booking.scheduled_date)}' + (f', {new_time}' if time_changed else ''))
+    else:
+        msg = f'Booking #{booking.id} ({_service(booking)}) on {_fmt_date(old_date)} is now in {new_time}'
+    msg += (f': {reason}' if reason else '') + '.'
     notify(booking.assigned_crew.all(), 'job_rescheduled', msg, link=crew_job_link(booking),
            alert=f'Booking #{booking.id} moved to {_fmt_date(booking.scheduled_date)}')
     if by_customer:
@@ -373,6 +384,28 @@ def booking_address_changed(booking, old_address):
     notify(booking.assigned_crew.all(), 'job_rescheduled',
            f'The address for booking #{booking.id} changed to {booking.service_address or "a new pin"}.',
            link=crew_job_link(booking), alert=f'New address for booking #{booking.id}')
+
+
+def booking_address_fixed_by_office(booking, old_address):
+    """The office corrected where the work happens: the crew navigate and check in there, the customer should know."""
+    where = booking.service_address or 'a new pin'
+    notify(booking.assigned_crew.all(), 'job_rescheduled',
+           f'The office changed the address for booking #{booking.id} to {where}.',
+           link=crew_job_link(booking), alert=f'New address for booking #{booking.id}')
+    if booking.user:
+        notify([booking.user], 'booking_changed',
+               f'We updated the address of your booking #{booking.id} ({_service(booking)}) to {where}'
+               + (f' (was {old_address})' if old_address else '') + '. Contact us if this isn’t right.',
+               link=MY_BOOKINGS, alert=f'Address updated for booking #{booking.id}')
+
+
+def booking_reopened(booking, note=''):
+    """A cancelled booking is back on: the office will confirm it again."""
+    if booking.user:
+        notify([booking.user], 'booking_reopened',
+               f'Your booking #{booking.id} ({_service(booking)} on {_fmt_date(booking.scheduled_date)}) is active again'
+               + (f': {note}' if note else '') + '. We’ll confirm it with you shortly.',
+               link=MY_BOOKINGS, alert=f'Booking #{booking.id} is active again')
 
 
 def booking_status_changed(booking, old, new, actor, note=''):

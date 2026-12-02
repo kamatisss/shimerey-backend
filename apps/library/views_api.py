@@ -41,6 +41,37 @@ def _complete_tracker(booking, user, remarks):
         )
 
 
+# Why the office cancels (the dialog's choices). "Other" needs a note; the customer sees the reason.
+CANCEL_REASONS = ('Customer asked to cancel', 'Customer can’t be reached', 'Outside our service area',
+                  'Duplicate booking', 'Weather or site not ready', 'Other')
+
+
+def withdraw_open_payment_requests(booking, user):
+    """
+    A cancelled booking takes no more payments: each PENDING payment link is checked with PayMongo first (one
+    paid a moment ago is kept as paid), then cancelled and its checkout expired. Returns the withdrawn requests.
+    The customer isn't told per link: the cancellation notice covers them.
+    """
+    tracker = getattr(booking, 'tracker', None)
+    if not tracker:
+        return []
+    withdrawn = []
+    for req in list(tracker.payment_requests.filter(status='PENDING')):
+        req = paymongo.sync_project_request_payment(req)
+        if req.status != 'PENDING':
+            continue
+        req.status = 'CANCELLED'
+        req.save(update_fields=['status'])
+        if req.paymongo_checkout_id:
+            paymongo.expire_checkout_session(req.paymongo_checkout_id)
+        ProjectHistoryLog.objects.create(
+            project=tracker, status_reached=tracker.status, trigger_user=user,
+            remarks=f'Payment request cancelled with the booking: ₱{req.amount:,.2f} — {req.label}',
+        )
+        withdrawn.append(req)
+    return withdrawn
+
+
 def _draft_portfolio(booking, user):
     """Draft the Project Hub entry on sign-off; never let a portfolio problem block the sign-off."""
     try:
@@ -205,13 +236,21 @@ class InventoryItemViewSet(viewsets.ModelViewSet):
             activity.record(self.request.user, 'stock', 'item_renamed', f'Renamed {old_name} to {item.name}',
                             link='/inventory', item=item.id)
 
+    @staticmethod
+    def _reason(request):
+        """The office's optional "why" from the confirm dialog (?reason= or body), kept with the log entry."""
+        raw = request.data.get('reason') or request.query_params.get('reason')
+        return ' '.join(str(raw or '').split())[:200]
+
     def destroy(self, request, *args, **kwargs):
         """Archive, never delete: past orders, saved designs and estimates still point at the item."""
         item = self.get_object()
+        reason = self._reason(request)
         item.is_active = False
         item.save(update_fields=['is_active'])
-        activity.record(request.user, 'stock', 'item_archived', f'Took {item.name} off sale (archived)',
-                        link='/inventory', item=item.id)
+        activity.record(request.user, 'stock', 'item_archived',
+                        f'Took {item.name} off sale (archived)' + (f' — reason: {reason}' if reason else ''),
+                        link='/inventory', item=item.id, reason=reason)
         return Response(self.get_serializer(item).data)
 
     @action(detail=True, methods=['post'])
@@ -222,6 +261,68 @@ class InventoryItemViewSet(viewsets.ModelViewSet):
         activity.record(request.user, 'stock', 'item_restored', f'Put {item.name} back on sale',
                         link='/inventory', item=item.id)
         return Response(self.get_serializer(item).data)
+
+    @action(detail=True, methods=['get'])
+    def usage(self, request, pk=None):
+        """
+        GET /api/inventory/:id/usage/ — where the item is still used, for the office's confirm dialogs:
+          orders {total, open}   orders with it (open = not delivered or cancelled: they still get delivered)
+          reviews                product reviews of it
+          designs                saved designs (and reviewed design versions) that include it
+          stock {quantity, value}, stock_moves (its recorded stock history)
+          in_use                 any orders, reviews or designs: a permanent delete would break those records
+        Carts don't count: each request checks its items against the catalog and drops unknown ones.
+        """
+        return Response(inventory.usage_of(self.get_object()))
+
+    @action(detail=False, methods=['get'])
+    def archived_info(self, request):
+        """GET /api/inventory/archived_info/ → {item id: {at, by, reason}}: when each archived item was archived."""
+        from .models import ActivityLog
+        archived = set(InventoryItem.objects.filter(is_active=False).values_list('id', flat=True))
+        out = {}
+        for log in ActivityLog.objects.filter(action='item_archived').select_related('actor').order_by('-created_at', '-id'):
+            item_id = (log.details or {}).get('item')
+            if item_id in archived and str(item_id) not in out:
+                out[str(item_id)] = {'at': log.created_at, 'by': activity.name_of(log.actor) if log.actor_id else 'System',
+                                     'reason': (log.details or {}).get('reason') or ''}
+        return Response(out)
+
+    @action(detail=True, methods=['post'])
+    def delete_permanently(self, request, pk=None):
+        """
+        POST /api/inventory/:id/delete_permanently/  {confirm_name}
+        The owner removes an item for good: only an archived item, only one that nothing uses (no orders, reviews or
+        designs: those must keep its name and picture), and only with its exact name typed. Its stock history goes
+        with it; saved carts drop it; its picture file is removed once the delete is saved. The Activity Log keeps
+        what it was (name, category, price, stock).
+        """
+        if not request.user.is_superuser:
+            return Response({'error': 'Only the System Administrator can delete items for good.'},
+                            status=status.HTTP_403_FORBIDDEN)
+        with transaction.atomic():
+            item = InventoryItem.objects.select_for_update().get(pk=self.get_object().pk)
+            if item.is_active:
+                return Response({'error': 'Archive the item first. Only archived items can be deleted for good.'},
+                                status=status.HTTP_400_BAD_REQUEST)
+            used = inventory.usage_of(item)
+            if used['in_use']:
+                return Response({'error': 'This item is still used, so it stays archived.', 'usage': used},
+                                status=status.HTTP_409_CONFLICT)
+            if ' '.join(str(request.data.get('confirm_name') or '').split()) != ' '.join(item.name.split()):
+                return Response({'error': 'Type the item’s name exactly to delete it.'}, status=status.HTTP_400_BAD_REQUEST)
+            snapshot = {'item': item.id, 'name': item.name, 'category': item.category, 'unit_price': str(item.unit_price),
+                        'stock_quantity': item.stock_quantity, 'stock_moves': used['stock_moves'], 'model_file': item.model_file}
+            picture = item.thumbnail.name if item.thumbnail else ''
+            inventory.drop_from_saved_carts(item.id)
+            item.delete()
+            activity.record(request.user, 'stock', 'item_deleted',
+                            f'Deleted {snapshot["name"]} for good (₱{item.unit_price:,.2f}, {snapshot["stock_quantity"]} in stock, '
+                            f'{snapshot["stock_moves"]} stock records)', link='/inventory', **snapshot)
+            if picture:
+                storage = InventoryItem._meta.get_field('thumbnail').storage
+                transaction.on_commit(lambda: storage.delete(picture))
+        return Response({'deleted': snapshot['item'], 'name': snapshot['name']})
 
     @action(detail=True, methods=['post'])
     def adjust_stock(self, request, pk=None):
@@ -506,10 +607,19 @@ class ServiceBookingViewSet(viewsets.ModelViewSet):
     # staff side. Their "cancel" keeps the booking as Cancelled (it used to be deleted outright).
     CUSTOMER_LOCKED = ('status', 'assigned_crew', 'staff_notes', 'milestones', 'progress_pct')
 
+    @staticmethod
+    def _is_crew(user):
+        return not user.is_superuser and getattr(getattr(user, 'staff_profile', None), 'role', None) == 'FIELD_CREW'
+
     def perform_update(self, serializer):
         booking = serializer.instance
         user = self.request.user
-        old_status, old_date, old_address = booking.status, booking.scheduled_date, booking.service_address
+        if self._is_crew(user):
+            # The crew app changes jobs only through its own actions: stages, photos, check-in, submit for sign-off
+            from rest_framework.exceptions import PermissionDenied
+            raise PermissionDenied('Field crew update jobs from the crew app (stages, photos and sign-off), '
+                                   'not by editing the booking.')
+        old_date, old_address = booking.scheduled_date, booking.service_address
         by_customer = not (user.is_staff or user.is_superuser)
         if by_customer:
             for field in self.CUSTOMER_LOCKED:
@@ -522,28 +632,71 @@ class ServiceBookingViewSet(viewsets.ModelViewSet):
                 # The crew navigates to and checks in at this pin: once work has started, call the office
                 from rest_framework.exceptions import ValidationError as DRFValidationError
                 raise DRFValidationError({'address': 'Work has started at this address; contact us to change it.'})
+        else:
+            # The office moves the date or time with Reschedule, which asks why and tells the customer and crew
+            data = serializer.validated_data
+            if ('scheduled_date' in data and data['scheduled_date'] != booking.scheduled_date) or \
+                    ('preferred_time' in data and data['preferred_time'] != booking.preferred_time):
+                from rest_framework.exceptions import ValidationError as DRFValidationError
+                raise DRFValidationError({'scheduled_date': 'Use Reschedule to move a booking: it asks why and tells '
+                                                            'the customer and the crew.'})
+        old_contact, old_notes = booking.contact_number, booking.notes
         booking = serializer.save()
         if booking.scheduled_date != old_date:
             notifications.booking_rescheduled(booking, old_date, by_customer=by_customer)
         if by_customer and booking.service_address != old_address:
             notifications.booking_address_changed(booking, old_address)
-        if booking.status != old_status and (user.is_staff or user.is_superuser):
-            notifications.booking_status_changed(booking, old_status, booking.status, user)
-            if booking.status == 'Cancelled':
-                activity.record(user, 'work', 'booking_cancelled', f'Cancelled booking #{booking.id} ({booking.service_type})',
-                                link=notifications.booking_office_path(booking.id), booking=booking.id, was=old_status)
+        if by_customer:
+            # The customer's own changes belong in the booking's history too
+            if booking.scheduled_date != old_date:
+                activity.record(user, 'work', 'booking_rescheduled',
+                                f'The customer moved booking #{booking.id} from {old_date:%b %d} to {booking.scheduled_date:%b %d}',
+                                link=notifications.booking_office_path(booking.id), booking=booking.id, by_customer=True,
+                                old_date=str(old_date), new_date=str(booking.scheduled_date))
+            if booking.service_address != old_address:
+                activity.record(user, 'work', 'booking_details_changed',
+                                f'The customer changed the address of booking #{booking.id}',
+                                link=notifications.booking_office_path(booking.id), booking=booking.id, by_customer=True,
+                                fields=['address'])
+        if not by_customer:
+            # The office corrected the booking's details: say what, and tell the people the address affects
+            changed = [label for label, before, after in (
+                ('contact number', old_contact, booking.contact_number), ('customer notes', old_notes, booking.notes),
+                ('address', old_address, booking.service_address)) if before != after]
+            if booking.service_address != old_address:
+                notifications.booking_address_fixed_by_office(booking, old_address)
+            if changed:
+                activity.record(user, 'work', 'booking_details_changed',
+                                f'Updated the {", ".join(changed)} of booking #{booking.id}',
+                                link=notifications.booking_office_path(booking.id), booking=booking.id, fields=changed)
+        # (Status never changes here: it is read-only on this route; see update_status)
 
     def destroy(self, request, *args, **kwargs):
+        """
+        Customers: their "cancel" (Pending / Preparing only) keeps the booking as Cancelled.
+        Staff: never. Deleting a booking would erase its project, payments, payment requests, history, photos,
+        crew check-ins and reviews with it; the office cancels instead (update_status), which keeps all of that.
+        """
         booking = self.get_object()
         user = request.user
+        if self._is_crew(user):
+            return Response({'error': 'Field crew can’t delete or cancel jobs. Ask the office.'},
+                            status=status.HTTP_403_FORBIDDEN)
         if user.is_staff or user.is_superuser:
-            return super().destroy(request, *args, **kwargs)
+            return Response({'error': 'Bookings can’t be deleted: that would erase their payments, history and photos. '
+                                      'Cancel the booking instead; everything is kept.'},
+                            status=status.HTTP_405_METHOD_NOT_ALLOWED)
         if booking.status not in ('Pending', 'Preparing'):
             return Response({'error': f'This booking is already {booking.status.lower()}; contact us to change it.'},
                             status=status.HTTP_400_BAD_REQUEST)
         booking.status = 'Cancelled'
-        booking.save(update_fields=['status'])
+        booking.cancel_reason, booking.cancelled_at = 'Cancelled by the customer', timezone.now()
+        booking.save(update_fields=['status', 'cancel_reason', 'cancelled_at'])
+        withdraw_open_payment_requests(booking, user)   # no more payments on a cancelled booking
         notifications.booking_cancelled_by_customer(booking)
+        activity.record(user, 'work', 'booking_cancelled', f'The customer cancelled booking #{booking.id}',
+                        link=notifications.booking_office_path(booking.id), booking=booking.id, by_customer=True,
+                        reason='Cancelled by the customer')
         return Response(status=status.HTTP_204_NO_CONTENT)
 
     @action(detail=True, methods=['patch'], permission_classes=[IsAuthenticated])
@@ -581,25 +734,234 @@ class ServiceBookingViewSet(viewsets.ModelViewSet):
                                 status=status.HTTP_400_BAD_REQUEST)
 
         old_status = booking.status
+        note = ' '.join(str(request.data.get('note') or '').split())[:300]
+        cancel_reason = ''
+        if new_status == 'Cancelled' and old_status != 'Cancelled':
+            # The office says why: the customer reads it in their notice and in My bookings
+            reason = str(request.data.get('reason') or '').strip()
+            if reason not in CANCEL_REASONS:
+                return Response({'error': 'Choose why the booking is cancelled.', 'reasons': CANCEL_REASONS},
+                                status=status.HTTP_400_BAD_REQUEST)
+            if reason == 'Other' and not note:
+                return Response({'error': 'Write a short reason for the customer.'}, status=status.HTTP_400_BAD_REQUEST)
+            cancel_reason = (note if reason == 'Other' else f'{reason}' + (f' — {note}' if note else ''))[:300]
+        if old_status == 'For Review' and new_status == 'Installing' and not note:
+            # Sending work back: the crew must know what still needs doing
+            return Response({'error': 'Tell the crew what still needs doing.'}, status=status.HTTP_400_BAD_REQUEST)
+        # A cancelled booking only comes back as a new request ("To confirm"): never straight to work or finished
+        reopening = old_status == 'Cancelled' and new_status == 'Pending'
+        if old_status == 'Cancelled' and new_status not in ('Cancelled', 'Pending'):
+            return Response({'error': 'A cancelled booking can only be reopened (it goes back to “To confirm”).'},
+                            status=status.HTTP_400_BAD_REQUEST)
+
         booking.status = new_status
+        if cancel_reason:
+            booking.cancel_reason, booking.cancelled_at = cancel_reason, timezone.now()
+        was_reason = booking.cancel_reason
+        if reopening:
+            booking.cancel_reason, booking.cancelled_at = '', None
         booking.save()
+        withdrawn = withdraw_open_payment_requests(booking, user) if cancel_reason else []
+        if reopening:
+            # The crew were told they no longer need to go: they're unassigned; the office assigns again after confirming
+            booking.assigned_crew.clear()
+            notifications.booking_reopened(booking, note)
+            activity.record(user, 'work', 'booking_reopened',
+                            f'Reopened booking #{booking.id} ({booking.service_type})' + (f' — {note}' if note else '')
+                            + (f' (it was cancelled: {was_reason})' if was_reason else ''),
+                            link=notifications.booking_office_path(booking.id), booking=booking.id, note=note,
+                            was_reason=was_reason)
 
         if new_status == 'For Review':
             notifications.job_review(booking, user)
         elif old_status != new_status:
-            # Sending a job back can carry a short reason for the crew
-            note = str(request.data.get('note') or '').strip()[:300]
-            notifications.booking_status_changed(booking, old_status, new_status, user, note)
+            notifications.booking_status_changed(booking, old_status, new_status, user, cancel_reason or note)
         if new_status == 'Finished':
             _complete_tracker(booking, request.user, 'Signed off by office admin.')
             _draft_portfolio(booking, request.user)
         if old_status != new_status and new_status in ('Finished', 'Cancelled'):
             done = new_status == 'Finished'
-            activity.record(user, 'work', 'job_signed_off' if done else 'booking_cancelled',
-                            f'{"Signed off" if done else "Cancelled"} booking #{booking.id} ({booking.service_type})',
-                            link=notifications.booking_office_path(booking.id), booking=booking.id, was=old_status)
+            summary = f'{"Signed off" if done else "Cancelled"} booking #{booking.id} ({booking.service_type})'
+            if cancel_reason:
+                summary += f' — reason: {cancel_reason}'
+            if withdrawn:
+                summary += f' ({len(withdrawn)} open payment link{"s" if len(withdrawn) != 1 else ""} cancelled)'
+            activity.record(user, 'work', 'job_signed_off' if done else 'booking_cancelled', summary,
+                            link=notifications.booking_office_path(booking.id), booking=booking.id, was=old_status,
+                            reason=cancel_reason)
+        if old_status == 'For Review' and new_status == 'Installing':
+            activity.record(user, 'work', 'job_sent_back', f'Sent booking #{booking.id} back to the crew — {note}',
+                            link=notifications.booking_office_path(booking.id), booking=booking.id, note=note)
+        # Every other move is recorded too, so the booking's history says who did what (bookings/:id/history/)
+        elif old_status != new_status and new_status not in ('Finished', 'Cancelled') and not reopening:
+            action, text = {
+                ('Pending', 'Preparing'): ('booking_confirmed', f'Confirmed booking #{booking.id} for {booking.scheduled_date:%b %d}'),
+            }.get((old_status, new_status), (
+                ('job_submitted', f'Submitted booking #{booking.id} for sign-off') if new_status == 'For Review'
+                else ('booking_status_changed', f'Moved booking #{booking.id} from {old_status} to {new_status}')))
+            activity.record(user, 'work', action, text, link=notifications.booking_office_path(booking.id),
+                            booking=booking.id, was=old_status, now=new_status)
 
-        return Response({'status': new_status})
+        return Response({'status': new_status, 'cancel_reason': booking.cancel_reason,
+                         'withdrawn_requests': len(withdrawn)})
+
+    RESCHEDULE_OPEN = ('Pending', 'Preparing', 'Installing')
+
+    @staticmethod
+    def _time_words(value):
+        """'anytime' → 'any time'; older bookings keep their own text ("8:00 AM - 10:00 AM")."""
+        return {'anytime': 'any time', 'morning': 'morning', 'afternoon': 'afternoon', '': 'any time'}.get(value or '', value)
+    TIME_CHOICES = ('anytime', 'morning', 'afternoon')
+
+    @action(detail=True, methods=['post'], permission_classes=[IsOfficeAdmin])
+    def reschedule(self, request, pk=None):
+        """
+        POST /api/bookings/:id/reschedule/  {scheduled_date: YYYY-MM-DD, preferred_time?, reason}
+        The office moves a booking: open bookings only, today or later, never onto a day blocked in Availability,
+        and always with a reason (the customer and the crew are told it). Returns the booking plus `crew_busy`:
+        assigned crew who already have other jobs that day (a warning, not a block).
+        """
+        booking = self.get_object()
+        if booking.status not in self.RESCHEDULE_OPEN:
+            why = {'For Review': 'the crew have finished the work'}.get(booking.status, f'it is {booking.status.lower()}')
+            return Response({'error': f'This booking can’t be moved: {why}.'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            new_date = datetime.date.fromisoformat(str(request.data.get('scheduled_date') or ''))
+        except ValueError:
+            return Response({'scheduled_date': 'Pick a date.'}, status=status.HTTP_400_BAD_REQUEST)
+        if new_date < timezone.localdate():
+            return Response({'scheduled_date': 'Pick today or a later date.'}, status=status.HTTP_400_BAD_REQUEST)
+        if BlackoutDate.objects.filter(date=new_date).exists():
+            return Response({'scheduled_date': 'That day is blocked in Availability. Pick another day, or unblock it first.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        new_time = str(request.data.get('preferred_time') or booking.preferred_time or 'anytime')
+        if new_time != booking.preferred_time and new_time not in self.TIME_CHOICES:
+            return Response({'preferred_time': 'Pick any time, morning or afternoon.'}, status=status.HTTP_400_BAD_REQUEST)
+        reason = ' '.join(str(request.data.get('reason') or '').split())[:200]
+        if not reason:
+            return Response({'reason': 'Say why it’s moving: the customer and the crew are told.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        old_date, old_time = booking.scheduled_date, booking.preferred_time
+        if new_date == old_date and new_time == old_time:
+            return Response({'error': 'That’s the same date and time it already has.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        booking.scheduled_date, booking.preferred_time = new_date, new_time
+        booking.save(update_fields=['scheduled_date', 'preferred_time', 'updated_at'])
+        notifications.booking_rescheduled(booking, old_date, by_customer=False, old_time=old_time, reason=reason)
+        activity.record(request.user, 'work', 'booking_rescheduled',
+                        f'Moved booking #{booking.id} from {old_date:%b %d} ({self._time_words(old_time)}) to '
+                        f'{new_date:%b %d} ({self._time_words(new_time)}) — reason: {reason}',
+                        link=notifications.booking_office_path(booking.id), booking=booking.id,
+                        old_date=str(old_date), new_date=str(new_date), old_time=old_time, new_time=new_time, reason=reason)
+        busy = []
+        for member in booking.assigned_crew.all():
+            others = (ServiceBooking.objects.filter(assigned_crew=member, scheduled_date=new_date)
+                      .exclude(pk=booking.pk).exclude(status__in=['Finished', 'Completed', 'Cancelled']).count())
+            if others:
+                busy.append({'name': member.get_full_name() or member.username, 'jobs': others})
+        return Response({**self.get_serializer(booking).data, 'crew_busy': busy})
+
+    @action(detail=True, methods=['get'], permission_classes=[IsOfficeAdmin])
+    def history(self, request, pk=None):
+        """
+        GET /api/bookings/:id/history/ — everything that happened to one booking, newest first:
+          booked     when the customer booked it
+          the Activity Log entries naming it: confirm, crew changes, stages, reschedules, edits, send-back,
+                     sign-off, cancel (with the reason), reopen; the customer's own changes too
+          the project log: office stages, payments and payment links, crew problem reports
+        Money is taken from the project log only (those actions write both), so nothing shows twice.
+        → {results: [{key, at, group: office|crew|customer|money, kind, text, by, reason}], total}
+        """
+        from .models import ActivityLog
+        booking = self.get_object()
+        tag = f'booking #{booking.id}'
+        # The date it was booked for: before its first recorded move (the booking only keeps the current date)
+        first_move = (ActivityLog.objects.filter(details__booking=booking.id, action='booking_rescheduled')
+                      .order_by('created_at', 'id').values_list('details', flat=True).first())
+        try:
+            booked_for = datetime.date.fromisoformat((first_move or {}).get('old_date') or '')
+        except ValueError:
+            booked_for = booking.scheduled_date
+        rows = [{
+            'key': 'booked', 'at': booking.created_at, 'group': 'customer', 'kind': 'booked',
+            'text': f'Booked {booking.get_service_type_display()} for {booked_for:%b %d, %Y}',
+            'by': activity.name_of(booking.user) if booking.user_id else '', 'reason': '',
+        }]
+
+        def group_of(user, details=None):
+            if (details or {}).get('by_customer') or (user and user.pk == booking.user_id):
+                return 'customer'
+            role = getattr(getattr(user, 'staff_profile', None), 'role', None)
+            return 'crew' if role == 'FIELD_CREW' else 'office'
+
+        signed_off = False
+        for log in (ActivityLog.objects.filter(details__booking=booking.id).exclude(area='money')
+                    .select_related('actor__staff_profile')):
+            d = log.details or {}
+            signed_off = signed_off or log.action == 'job_signed_off'
+            reason = d.get('reason') or d.get('note') or ''
+            text = log.summary.replace(tag, 'the booking')
+            if reason:   # its own line in the panel, so not repeated in the sentence
+                text = text.replace(f' — reason: {reason}', '').replace(f' — {reason}', '')
+            rows.append({'key': f'log:{log.pk}', 'at': log.created_at, 'group': group_of(log.actor, d),
+                         'kind': log.action, 'text': text, 'by': activity.name_of(log.actor) if log.actor_id else 'System',
+                         'reason': '' if reason == 'Cancelled by the customer' else reason})
+
+        tracker = getattr(booking, 'tracker', None)
+        if tracker:
+            for h in tracker.history_logs.select_related('trigger_user__staff_profile'):
+                if h.remarks == 'Project created from customer booking.' or (signed_off and h.remarks == 'Signed off by office admin.'):
+                    continue
+                text = h.remarks or f'Project stage: {h.get_status_reached_display()}'
+                money = '₱' in text or 'payment' in text.lower()
+                rows.append({'key': f'h:{h.pk}', 'at': h.timestamp, 'group': 'money' if money else group_of(h.trigger_user),
+                             'kind': 'money' if money else ('problem' if text.startswith('Problem reported') else 'project'),
+                             'text': text, 'by': activity.name_of(h.trigger_user) if h.trigger_user_id else 'System',
+                             'reason': ''})
+        rows.sort(key=lambda r: (r['at'], r['key']), reverse=True)
+        return Response({'results': rows[:300], 'total': len(rows)})
+
+    @action(detail=True, methods=['get'], permission_classes=[IsOfficeAdmin])
+    def checklist(self, request, pk=None):
+        """
+        GET /api/bookings/:id/checklist/ — what the office's confirm / cancel / sign-off dialogs show:
+          crew_names      who is assigned
+          money           {total, paid, remaining, open_requests: [{label, amount}]}
+          photos          {BEFORE, DURING, AFTER} counts
+          stages          {done: [labels], missing: [labels]}  (the crew's stages)
+          problems        what the crew reported on this job, newest first: [{at, text}]
+          blockers        why the crew couldn't submit it yet (empty = ready)
+          cancel_reasons  the choices for a cancellation
+        """
+        booking = self.get_object()
+        tracker = getattr(booking, 'tracker', None)
+        money = {'total': 0.0, 'paid': 0.0, 'remaining': 0.0, 'open_requests': []}
+        problems = []
+        photos = {'BEFORE': 0, 'DURING': 0, 'AFTER': 0}
+        if tracker:
+            money = {
+                'total': float(tracker.total_price), 'remaining': float(tracker.remaining_balance),
+                'paid': float(tracker.total_price - tracker.remaining_balance),
+                'open_requests': [{'label': r.label, 'amount': float(r.amount)}
+                                  for r in tracker.payment_requests.filter(status='PENDING').order_by('created_at')],
+            }
+            for row in ProjectProgressMedia.objects.filter(project=tracker).values('construction_phase').annotate(n=Count('id')):
+                photos[row['construction_phase']] = row['n']
+            marker = 'Problem reported by the crew: '
+            problems = [{'at': log.timestamp, 'text': log.remarks[len(marker):]}
+                        for log in ProjectHistoryLog.objects.filter(project=tracker, remarks__startswith=marker).order_by('-timestamp')[:5]]
+        done = set(ProjectMilestone.objects.filter(booking=booking, phase__in=field_work.CREW_STAGES, completion_pct=100)
+                   .values_list('phase', flat=True))
+        labels = field_work.STAGE_LABELS
+        return Response({
+            'id': booking.id, 'status': booking.status,
+            'crew_names': [u.get_full_name() or u.username for u in booking.assigned_crew.all()],
+            'money': money, 'photos': photos, 'problems': problems,
+            'stages': {'done': [labels.get(p, p) for p in field_work.CREW_STAGES if p in done],
+                       'missing': [labels.get(p, p) for p in field_work.CREW_STAGES if p not in done]},
+            'blockers': field_work.sign_off_blockers(booking),
+            'cancel_reasons': CANCEL_REASONS,
+        })
 
     @action(detail=True, methods=['get', 'post'], url_path='progress-media')
     def progress_media(self, request, pk=None):
@@ -848,6 +1210,7 @@ class ServiceBookingViewSet(viewsets.ModelViewSet):
                                       'or record that they approved it in person.'}, status=status.HTTP_400_BAD_REQUEST)
 
         milestone, _ = ProjectMilestone.objects.get_or_create(booking=booking, phase=phase)
+        was_done = milestone.completion_pct >= 100
         milestone.completion_pct = pct
         if notes:
             milestone.notes = notes
@@ -878,9 +1241,17 @@ class ServiceBookingViewSet(viewsets.ModelViewSet):
         booking.progress_pct = int(completed_count / len(active_phases) * 100)
         
         # Auto-update status to Installing if not already there, since active work is happening
-        if booking.status in ['Pending', 'Preparing']:
+        started = booking.status in ['Pending', 'Preparing']
+        if started:
             booking.status = 'Installing'
         booking.save()
+        # The booking's history: who finished (or undid) which stage
+        label = field_work.STAGE_LABELS.get(phase, dict(ProjectMilestone.PHASE_CHOICES).get(phase, phase))
+        if (pct >= 100) != was_done:
+            activity.record(request.user, 'work', 'stage_done' if pct >= 100 else 'stage_undone',
+                            f'{"Finished" if pct >= 100 else "Undid"} {label} on booking #{booking.id}'
+                            + (' (work started)' if started else ''),
+                            link=notifications.booking_office_path(booking.id), booking=booking.id, phase=phase)
 
         serializer = ServiceBookingSerializer(booking, context={'request': request})
         return Response({
@@ -918,10 +1289,9 @@ class ServiceBookingViewSet(viewsets.ModelViewSet):
             single = request.data.get('crew_id') or request.data.get('assigned_crew')
             crew_ids = [single] if single else []
 
-        # Empty list → clear all crew
-        if not crew_ids:
-            booking.assigned_crew.clear()
-            return Response(ServiceBookingSerializer(booking, context={'request': request}).data)
+        # Empty list → clear all crew. It goes through the same steps below, so the crew who are taken off
+        # the job are told (it used to clear them silently) and the change is recorded.
+        crew_ids = crew_ids or []
 
         # Validate each crew member
         crew_users = []
@@ -951,6 +1321,13 @@ class ServiceBookingViewSet(viewsets.ModelViewSet):
         kept = {u.id for u in crew_users}
         removed = list(User.objects.filter(id__in=previously_assigned - kept))
         notifications.crew_changed(booking, added, removed)
+        if added or removed:
+            names = lambda users: ', '.join(activity.name_of(u) for u in users)   # noqa: E731
+            parts = ([f'assigned {names(added)}'] if added else []) + ([f'removed {names(removed)}'] if removed else [])
+            activity.record(request.user, 'work', 'crew_changed',
+                            f'Crew for booking #{booking.id}: {"; ".join(parts)}',
+                            link=notifications.booking_office_path(booking.id), booking=booking.id,
+                            added=[u.id for u in added], removed=[u.id for u in removed])
 
         return Response(ServiceBookingSerializer(booking, context={'request': request}).data)
 
@@ -1951,6 +2328,10 @@ def project_payment_checkout(request, token):
     if req.status != 'PENDING':
         return Response({'error': f'This payment is already {req.get_status_display().lower()}.'},
                         status=status.HTTP_400_BAD_REQUEST)
+    if req.project.booking.status == 'Cancelled':
+        # Belt and braces: cancelling a booking withdraws its links, but never take money for a cancelled job
+        return Response({'error': 'This booking was cancelled, so this payment link no longer works.'},
+                        status=status.HTTP_400_BAD_REQUEST)
     try:
         url = paymongo.open_session_url(req.paymongo_checkout_id)
         if not url:
@@ -2008,30 +2389,42 @@ def password_reset_request(request):
     FRONTEND_URL/reset-password?uid=…&token=…  (Django's signed, single-use reset token).
     Always answers the same, so it can't be used to find out who has an account.
     """
-    from django.contrib.auth.tokens import default_token_generator
-    from django.core.mail import send_mail
-    from django.utils.encoding import force_bytes
-    from django.utils.http import urlsafe_base64_encode
-
     email = str(request.data.get('email') or '').strip()
     if not email:
         return Response({'error': 'Enter the email on your account.'}, status=status.HTTP_400_BAD_REQUEST)
     for user in User.objects.filter(email__iexact=email, is_active=True):
         if not user.has_usable_password() and user.is_staff:
             continue  # staff without a password are managed by the owner
-        uid = urlsafe_base64_encode(force_bytes(user.pk))
-        link = f'{settings.FRONTEND_URL}/reset-password?uid={uid}&token={default_token_generator.make_token(user)}'
-        brand = notifications.business_name()
-        try:
-            send_mail(f'{brand}: choose a new password',
-                      f'Hi {user.first_name or user.username},\n\n'
-                      f'Someone (hopefully you) asked to reset the password for your {brand} account '
-                      f'"{user.username}". Choose a new one here:\n\n{link}\n\n'
-                      'If it wasn\'t you, ignore this email: your password stays the same.\n',
-                      settings.DEFAULT_FROM_EMAIL, [user.email])
-        except Exception:  # noqa: BLE001 — never reveal mail problems (or who exists) to the caller
-            logger.exception('Password reset email to user #%s failed', user.pk)
+        send_reset_email(user)   # a mail problem is logged, never shown (or who exists)
     return Response({'message': RESET_SENT})
+
+
+def send_reset_email(user, by_owner=False):
+    """
+    Email the account a one-time link: FRONTEND_URL/reset-password?uid=…&token=… (Django's signed, single-use
+    reset token). Used by "Forgot password" and by the owner's "Send reset link" (User accounts). True if sent.
+    """
+    from django.contrib.auth.tokens import default_token_generator
+    from django.core.mail import send_mail
+    from django.utils.encoding import force_bytes
+    from django.utils.http import urlsafe_base64_encode
+
+    uid = urlsafe_base64_encode(force_bytes(user.pk))
+    link = f'{settings.FRONTEND_URL}/reset-password?uid={uid}&token={default_token_generator.make_token(user)}'
+    brand = notifications.business_name()
+    who_asked = ('The account administrator sent you this link to choose a new password for your {brand} account '
+                 if by_owner else 'Someone (hopefully you) asked to reset the password for your {brand} account ')
+    try:
+        send_mail(f'{brand}: choose a new password',
+                  f'Hi {user.first_name or user.username},\n\n'
+                  + who_asked.format(brand=brand)
+                  + f'"{user.username}". Choose a new one here:\n\n{link}\n\n'
+                  'If you didn\'t expect this, ignore this email: your password stays the same.\n',
+                  settings.DEFAULT_FROM_EMAIL, [user.email])
+        return True
+    except Exception:  # noqa: BLE001
+        logger.exception('Password reset email to user #%s failed', user.pk)
+        return False
 
 
 password_reset_request.cls.throttle_scope = 'password_reset'
@@ -2179,13 +2572,17 @@ class UserViewSet(viewsets.ModelViewSet):
         old_role, was_active = activity.role_of(before), before.is_active
         user = User.objects.select_related('staff_profile').get(pk=serializer.save().pk)
         who = activity.name_of(user)
+        # The owner's optional "why" from the confirm dialog (not an account field): kept with the log entry
+        reason = ' '.join(str(data.get('reason') or '').split())[:200]
+        why = f' — reason: {reason}' if reason else ''
         if activity.role_of(user) != old_role:
             activity.record(self.request.user, 'people', 'role_changed',
-                            f'Changed {who} from {old_role} to {activity.role_of(user)}', link='/manage-users', user=user.id)
+                            f'Changed {who} from {old_role} to {activity.role_of(user)}{why}', link='/manage-users',
+                            user=user.id, reason=reason)
         if user.is_active != was_active:
             activity.record(self.request.user, 'people', 'account_enabled' if user.is_active else 'account_disabled',
-                            f'{"Re-enabled" if user.is_active else "Disabled"} the account of {who}',
-                            link='/manage-users', user=user.id)
+                            f'{"Re-enabled" if user.is_active else "Disabled"} the account of {who}{why}',
+                            link='/manage-users', user=user.id, reason=reason)
         if self.request.data.get('password'):
             from .jwt_session import end_all_sessions
             end_all_sessions(user)   # the old password's sessions end with it
@@ -2204,6 +2601,258 @@ class UserViewSet(viewsets.ModelViewSet):
         summary = f'Deleted the account of {activity.name_of(instance)} ({activity.role_of(instance)})'
         instance.delete()
         activity.record(self.request.user, 'people', 'user_deleted', summary, link='/manage-users')
+
+    @action(detail=True, methods=['get'])
+    def summary(self, request, pk=None):
+        """
+        GET /api/users/:id/summary/ — what deactivating the account or changing its role would touch, for the
+        owner's confirm dialog. Warn-only: nothing here blocks the change.
+          orders / bookings: {total, open}  (their own, as a customer)
+          crew (field crew only): upcoming_jobs (assigned, not finished or cancelled), deliveries (assigned, not
+          delivered or cancelled), cash_held: {orders, total} (COD cash not yet handed to the office)
+        """
+        user = self._open_account()
+        from django.db.models import Sum
+        from .account import profile_of
+        orders = Order.objects.filter(user=user)
+        bookings = ServiceBooking.objects.filter(user=user)
+        closed_job = list(ServiceBooking.DONE_STATUSES) + ['Cancelled']
+        projects = ProjectTracker.objects.filter(booking__user=user).exclude(booking__status='Cancelled')
+        paid_orders = orders.filter(payment_status='Paid').aggregate(t=Sum('total_price'))['t'] or 0
+        paid_projects = projects.aggregate(t=Sum(F('total_price') - F('remaining_balance')))['t'] or 0
+        profile = profile_of(user)
+        out = {
+            'id': user.id,
+            'phone': profile.phone,
+            'last_login': user.last_login,
+            'signed_out_everywhere_at': profile.signed_out_everywhere_at,
+            'orders': {'total': orders.count(), 'open': orders.exclude(status__in=['Delivered', 'Cancelled']).count()},
+            'bookings': {'total': bookings.count(), 'open': bookings.exclude(status__in=closed_job).count()},
+            # Same rules as Reports / the Business overview: paid orders + what was paid on projects; owed = open
+            # project balances (cancelled jobs left out)
+            'money': {'paid': float(paid_orders + paid_projects),
+                      'owed': float(projects.filter(remaining_balance__gt=0).aggregate(t=Sum('remaining_balance'))['t'] or 0)},
+            'crew': None,
+        }
+        staff = getattr(user, 'staff_profile', None)
+        if getattr(staff, 'role', None) == 'FIELD_CREW' and not user.is_superuser:
+            from . import crew_sync
+            held = cash.with_crew(user).aggregate(n=Count('id'), total=Sum('total_price'))
+            month_start = timezone.localtime().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            shifts = Attendance.objects.filter(staff=user, clock_in_time__gte=month_start, clock_out_time__isnull=False)
+            on_shift = Attendance.objects.filter(staff=user, clock_in_time__isnull=False, clock_out_time__isnull=True).exists()
+            out['crew'] = {
+                'upcoming_jobs': user.assigned_bookings.exclude(status__in=closed_job).count(),
+                'deliveries': Order.objects.filter(delivery_crew=user).exclude(status__in=['Delivered', 'Cancelled']).count(),
+                'cash_held': {'orders': held['n'] or 0, 'total': float(held['total'] or 0)},
+                'hours_this_month': round(sum(s.total_hours or 0 for s in shifts), 1),
+                'on_shift': on_shift,
+                'sync': {'state': crew_sync.state_of(staff, on_shift), 'at': staff.sync_at,
+                         'waiting': staff.sync_waiting, 'failed': staff.sync_failed},
+            }
+        return Response(out)
+
+    def _open_account(self):
+        """The account in the URL; a closed account (the customer erased it) can't be looked into or changed."""
+        user = self.get_object()
+        if self._closed(user):
+            from rest_framework.exceptions import ValidationError
+            raise ValidationError({'error': 'The customer closed this account. It can’t be changed.'})
+        return user
+
+    @action(detail=True, methods=['patch'])
+    def details(self, request, pk=None):
+        """
+        PATCH /api/users/:id/details/  {first_name?, last_name?, email?, phone?}
+        The owner corrects an account's details, by the same rules as My account (account.py): a first name,
+        one account per email (Forgot password finds accounts by it), a PH mobile number. The username is the
+        sign-in name and stays as it is. One Activity Log entry says what changed.
+        """
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from django.core.validators import validate_email
+        from .account import NAME_MAX, email_taken, profile_of
+        user = self._open_account()
+        profile = profile_of(user)
+        data, errors, changes = request.data, {}, {}
+        for field in ('first_name', 'last_name'):
+            if field in data:
+                value = ' '.join(str(data.get(field) or '').split())
+                if field == 'first_name' and not value:
+                    errors[field] = 'Enter a first name.'
+                elif len(value) > NAME_MAX:
+                    errors[field] = f'Keep it under {NAME_MAX} characters.'
+                elif value != getattr(user, field):
+                    changes[field] = value
+        if 'email' in data:
+            email = str(data.get('email') or '').strip()
+            if email != (user.email or ''):
+                try:
+                    validate_email(email)
+                except DjangoValidationError:
+                    errors['email'] = 'Enter a valid email address.'
+                else:
+                    if email_taken(email, user):
+                        errors['email'] = 'Another account already uses this email.'
+                    else:
+                        changes['email'] = email
+        phone = None
+        if 'phone' in data:
+            raw = str(data.get('phone') or '').strip()
+            phone = '' if not raw else normalize_ph_mobile(raw)
+            if phone is None:
+                errors['phone'] = 'Enter a PH mobile number, e.g. 09171234567.'
+            elif phone == profile.phone:
+                phone = None
+        if errors:
+            return Response(errors, status=status.HTTP_400_BAD_REQUEST)
+
+        parts, old, new = [], {}, {}
+        if changes:
+            for field, value in changes.items():
+                old[field], new[field] = getattr(user, field), value
+                setattr(user, field, value)
+            user.save(update_fields=list(changes))
+        if phone is not None:
+            old['phone'], new['phone'] = profile.phone, phone
+            profile.phone = phone
+            profile.save(update_fields=['phone', 'updated_at'])
+        if 'first_name' in new or 'last_name' in new:
+            parts.append('name')
+        if 'email' in new:
+            parts.append(f'email ({old["email"] or "none"} → {new["email"]})')
+        if 'phone' in new:
+            parts.append('mobile number')
+        if parts:
+            activity.record(request.user, 'people', 'details_changed',
+                            f'Updated the {", ".join(parts)} of {activity.name_of(user)}', link='/manage-users',
+                            user=user.id, old=old, new=new)
+        return Response({**self.get_serializer(user).data, 'phone': profile.phone, 'changed': sorted(new)})
+
+    @action(detail=True, methods=['post'])
+    def send_reset_link(self, request, pk=None):
+        """POST /api/users/:id/send_reset_link/ — email them a one-time link to choose a new password."""
+        user = self._open_account()
+        if not user.is_active:
+            return Response({'error': 'Re-activate the account first: a deactivated account can’t use the link.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        if not user.email:
+            return Response({'error': 'This account has no email address. Add one under Details first.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        if not send_reset_email(user, by_owner=True):
+            return Response({'error': 'The email could not be sent. Try again in a few minutes.'},
+                            status=status.HTTP_502_BAD_GATEWAY)
+        activity.record(request.user, 'people', 'reset_link_sent',
+                        f'Sent {activity.name_of(user)} a password reset link', link='/manage-users', user=user.id)
+        return Response({'message': f'Reset link sent to {user.email}.'})
+
+    @action(detail=True, methods=['post'], url_path='sign_out_everywhere')
+    def end_sessions(self, request, pk=None):
+        """POST /api/users/:id/sign_out_everywhere/ — every device they're signed in on is signed out now
+        (a lost phone, or a role change that should show at once). Their password stays the same."""
+        user = self._open_account()
+        if user.pk == request.user.pk:
+            return Response({'error': 'For your own account, use My account → Sign out everywhere (it keeps this '
+                                      'device signed in).'}, status=status.HTTP_400_BAD_REQUEST)
+        from .jwt_session import end_all_sessions
+        from .account import profile_of
+        end_all_sessions(user)
+        activity.record(request.user, 'people', 'signed_out_everywhere',
+                        f'Signed {activity.name_of(user)} out on every device', link='/manage-users', user=user.id)
+        return Response({'signed_out_everywhere_at': profile_of(user).signed_out_everywhere_at})
+
+    HISTORY_PAGE = 30
+    HISTORY_SHOW = ('all', 'account', 'actions', 'records')
+
+    @action(detail=True, methods=['get'])
+    def history(self, request, pk=None):
+        """
+        GET /api/users/:id/history/?show=all|account|actions|records&cursor=…
+        One account's timeline, newest first, 30 at a time:
+          account  done TO the account (Activity Log entries naming it: role, status, details, reset link, sign-outs)
+          actions  done BY them (Activity Log entries they made: prices, sign-offs, their own email change…)
+          records  their orders, bookings, shifts (clock in / out), deliveries and cash handed to the office
+        → {results: [{key, at, group, type, text, by, reason}], next: cursor | null}
+        The cursor is the last row's "time|key", so rows that share a time are never skipped or repeated.
+        """
+        from django.utils.dateparse import parse_datetime
+        from .models import ActivityLog
+        user = self._open_account()
+        show =request.query_params.get('show') if request.query_params.get('show') in self.HISTORY_SHOW else 'all'
+        limit = self.HISTORY_PAGE
+        cursor_at, cursor_key = None, ''
+        raw = str(request.query_params.get('cursor') or '')
+        if '|' in raw:
+            cursor_at, cursor_key = parse_datetime(raw.split('|', 1)[0]), raw.split('|', 1)[1]
+
+        entries, more = [], False
+
+        def take(qs, field, prefix, make):
+            # Each source: its next limit + 1 rows after the cursor, in the timeline's order (time, then key).
+            # Rows at exactly the cursor's time come next only if their key sorts below the cursor's key: same
+            # source → lower pk; another source → by the key prefixes (none of them starts another one).
+            nonlocal more
+            if cursor_at:
+                cprefix, _, cpk = cursor_key.partition(':')
+                if prefix == cprefix:
+                    tie = Q(**{field: cursor_at, 'pk__lt': int(cpk or 0)})
+                elif f'{prefix}:' < f'{cprefix}:':
+                    tie = Q(**{field: cursor_at})
+                else:
+                    tie = Q(pk__in=[])
+                qs = qs.filter(Q(**{f'{field}__lt': cursor_at}) | tie)
+            rows = list(qs.order_by(f'-{field}', '-pk')[:limit + 1])
+            more = more or len(rows) > limit
+            entries.extend(make(r) for r in rows[:limit])
+
+        def log_row(group):
+            def make(r):
+                reason = (r.details or {}).get('reason') or ''
+                text = r.summary
+                # The log's summary carries the reason for the Activity Log page; here it has a line of its own
+                if reason and text.endswith(f' — reason: {reason}'):
+                    text = text[:-len(f' — reason: {reason}')]
+                return {'key': f'log:{r.pk:010d}', 'at': r.created_at, 'group': group, 'type': r.action,
+                        'text': text, 'by': activity.name_of(r.actor) if r.actor_id else 'System', 'reason': reason}
+            return make
+
+        logs = ActivityLog.objects.select_related('actor')
+        if show in ('all', 'account'):
+            take(logs.filter(details__user=user.id).exclude(actor=user), 'created_at', 'log', log_row('account'))
+        if show in ('all', 'actions'):
+            take(logs.filter(actor=user), 'created_at', 'log', log_row('actions'))
+        if show in ('all', 'records'):
+            def rec(prefix, at_field, kind, text):
+                return lambda r: {'key': f'{prefix}:{r.pk:010d}', 'at': getattr(r, at_field), 'group': 'records',
+                                  'type': kind, 'text': text(r), 'by': '', 'reason': ''}
+            take(Order.objects.filter(user=user), 'created_at', 'order', rec('order', 'created_at', 'order', lambda o:
+                 f'Placed order #{o.pk} · ₱{o.total_price:,.2f} · {o.status}, payment {o.payment_status.lower()}'))
+            take(ServiceBooking.objects.filter(user=user), 'created_at', 'booking', rec('booking', 'created_at', 'booking', lambda b:
+                 f'Booked {b.get_service_type_display()} (#{b.pk}) for {b.scheduled_date:%b %d, %Y} · {b.status}'))
+            if user.is_staff:
+                take(Attendance.objects.filter(staff=user, clock_in_time__isnull=False), 'clock_in_time', 'in',
+                     rec('in', 'clock_in_time', 'clock_in', lambda a: f'Clocked in at {a.clock_in_address or "an unknown place"}'))
+                take(Attendance.objects.filter(staff=user, clock_out_time__isnull=False), 'clock_out_time', 'out',
+                     rec('out', 'clock_out_time', 'clock_out', lambda a: f'Clocked out at {a.clock_out_address or "an unknown place"}'
+                         + (f' · {a.total_hours} h' if a.total_hours is not None else '')
+                         + (f' · closed by the office: {a.close_note}' if a.closed_by_id else '')))
+                take(Order.objects.filter(delivered_by=user, delivered_at__isnull=False), 'delivered_at', 'delivered',
+                     rec('delivered', 'delivered_at', 'delivery', lambda o: f'Delivered order #{o.pk} to {o.customer_name}'
+                         + (f' · collected ₱{o.total_price:,.2f} cash' if o.payment_method == 'cod' else '')))
+                take(logs.filter(action='cash_received', details__crew=user.id), 'created_at', 'log', lambda r: {
+                    'key': f'log:{r.pk:010d}', 'at': r.created_at, 'group': 'records', 'type': 'cash_handover',
+                    'text': r.summary, 'by': activity.name_of(r.actor) if r.actor_id else 'System', 'reason': ''})
+
+        # Newest first; past the cursor only; one row per key (a log row can match two sources)
+        seen, rows = set(), []
+        for e in sorted(entries, key=lambda e: (e['at'], e['key']), reverse=True):
+            if e['key'] in seen or (cursor_at and (e['at'], e['key']) >= (cursor_at, cursor_key)):
+                continue
+            seen.add(e['key'])
+            rows.append(e)
+        more = more or len(rows) > limit
+        rows = rows[:limit]
+        nxt = f'{rows[-1]["at"].isoformat()}|{rows[-1]["key"]}' if more and rows else None
+        return Response({'results': rows, 'next': nxt, 'show': show})
 
     @action(detail=True, methods=['get'])
     def activity_log(self, request, pk=None):

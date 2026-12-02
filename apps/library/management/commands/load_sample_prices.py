@@ -158,7 +158,16 @@ SAMPLE_SPECIMENS = {
     'Codiaeum variegatum': (300, 1.0),
     'Plumeria': (2500, 3.0),           # a branched young tree instead of a 1.5 m cutting
     'Christmas Palm': (2200, 3.5),     # a palm with a trunk already showing
+    'Livistona palm': (3200, 3.5),     # a palm with a trunk, not a 2 m pot
+    'Bamboo': (1800, 6.0),             # an established clump
+    'Strelitzia': (900, 1.4),          # a clump with several fans
+    'Heliconia rostrata': (600, 2.2),  # an established clump, flowering
 }
+
+# Bed edging round a lawn garden's beds, supplied and laid, per metre (2026-12-01): a rough mid-range figure for
+# plastic or brick edging with labour. Only set while the office hasn't priced it (0 = not offered); the owner
+# sets the real rate, or 0, in Pricing settings.
+SAMPLE_EDGING_PER_M = 150
 
 
 class Command(BaseCommand):
@@ -254,6 +263,16 @@ class Command(BaseCommand):
                 activity.record(None, 'stock', 'sample_specimens_loaded',
                                 f'Set sample specimen sizes for {len(specimens)} plants (demo; correct them in Inventory)',
                                 link='/inventory', products=[n for n, _, _ in specimens])
+            from apps.library.models import PricingSettings
+            ps = PricingSettings.current()
+            if ps.edging_per_m == 0:
+                self.stdout.write(f'  bed edging: sample rate ₱{SAMPLE_EDGING_PER_M} per metre')
+                if not dry:
+                    ps.edging_per_m = Decimal(SAMPLE_EDGING_PER_M)
+                    ps.save(update_fields=['edging_per_m'])
+                    activity.record(None, 'stock', 'sample_edging_loaded',
+                                    f'Set a sample bed edging rate of ₱{SAMPLE_EDGING_PER_M}/m (demo; set the real rate, or 0 '
+                                    'for "not offered", in Pricing settings)', link='/pricing')
             looked = []
             for name, values in SAMPLE_LOOKS.items():
                 item = InventoryItem.objects.filter(name=name, category='plant').first()

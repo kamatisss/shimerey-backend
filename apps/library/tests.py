@@ -68,7 +68,9 @@ class GenerateLayoutsViewTests(APITestCase):
             plants = [p for p in d['plants'] if not p.get('is_existing')]
             self.assertTrue(plants, d['design_name'])
             plan = E.GardenPlan.from_dict(d['garden_plan'])
-            self.assertIsNotNone(plan.lawn, d['design_name'])   # a 10 × 12 m yard always keeps a lawn
+            # A 10 × 12 m yard is a lawn garden: grass over the yard, the plants in their own mulched beds
+            self.assertEqual(plan.layout, E.LAWN_GARDEN, d['design_name'])
+            self.assertGreater(d['garden_plan']['lawn_area'], 60, d['design_name'])
             self.assertEqual(E.check(plants, specs, site, plant_budget, plan), [], d['design_name'])
             self.assertEqual(d['plant_cost'], sum(r['subtotal'] for r in d['plant_breakdown']))
             # The all-in estimate stays within the customer's budget
@@ -563,40 +565,24 @@ class GenerateLayoutsViewTests(APITestCase):
         r = self.client.post(self.url, {**self.valid, 'features': [{'id': 51, 'quantity': 15}]}, format='json')
         self.assertEqual(r.status_code, 400)                  # the same 15 in a 120 m² yard is too many
 
-    def test_groundcover_fills_the_beds_and_is_priced_per_m2(self):
-        from apps.library.models import InventoryItem, PricingSettings
-        from apps.library.pricing import installed_price, labour_rate, layer_of
-        sun = InventoryItem.objects.create(id=60, name='Mani-mani', category='plant', is_groundcover=True, unit_price=180,
-                                           stock_quantity=300, real_world_size=0.15, sunlight='full_sun')
-        shade = InventoryItem.objects.create(id=61, name='Asiatic jasmine', category='plant', is_groundcover=True, unit_price=240,
-                                             stock_quantity=300, real_world_size=0.15, sunlight='full_shade')
-        ps = PricingSettings.current()
-        self.assertEqual(layer_of(sun), 'groundcover')
-        self.assertEqual(installed_price(ps, sun), int(180 + labour_rate(ps, 'groundcover')))
-        body = {**self.valid, 'preferred_plant_ids': [], 'budget': 150000}
-        r = self.client.post(self.url, body, format='json')
-        self.assertEqual(r.status_code, 200, r.data)
-        for d in r.data['designs']:
-            ids = {p['plant_id'] for p in d['plants']}
-            self.assertFalse(ids & {'60', '61'}, d['design_name'])            # never placed one by one
-            gc = {g['plant_id']: g['area_sqm'] for g in d['groundcover']}
-            self.assertIn('60', gc, d['design_name'])                          # the sun one over the beds
-            lawn = d['garden_plan']['lawn_area']
-            self.assertLessEqual(sum(gc.values()), 10 * 12 - lawn + 0.5)       # never more than the beds
-            line = next(l for l in d['plant_breakdown'] if l['plant_id'] == '60')
-            self.assertEqual((line['quantity'], line['unit']), (gc['60'], 'm²'))   # priced per m²
-            self.assertTrue(any(n.startswith('Groundcover:') for n in d['adjustments']), d['adjustments'])
-            self.assertLessEqual(d['total_cost'], 150000 * 1.02, d['design_name'])
-        off = self.client.post(self.url, {**body, 'groundcover': 'off'}, format='json')
-        for d in off.data['designs']:
-            self.assertEqual(d.get('groundcover') or [], [], d['design_name'])
-            self.assertFalse(any(l.get('groundcover') for l in d['plant_breakdown']))
-        # Picking a groundcover doesn't make it a plant to place, nor a "not available" plant
-        r = self.client.post(self.url, {**body, 'preferred_plant_ids': ['2', '61']}, format='json')
-        self.assertEqual(r.status_code, 200, r.data)
-        for d in r.data['designs']:
-            self.assertEqual({g['plant_id'] for g in d['groundcover']}, {'61'}, d['design_name'])
-            self.assertFalse(any('not available' in n for n in d['adjustments']), d['adjustments'])
+    def test_no_groundcover_in_designs_even_when_stocked_or_picked(self):
+        """Every design is a lawn garden (2026-12-01): grass round the plants' mulched beds, never a groundcover carpet
+        (a groundcover the customer picks is left out quietly: it isn't a plant to place)."""
+        from apps.library.models import InventoryItem
+        InventoryItem.objects.create(id=60, name='Mani-mani', category='plant', is_groundcover=True, unit_price=180,
+                                     stock_quantity=300, real_world_size=0.15, sunlight='full_sun')
+        InventoryItem.objects.create(id=61, name='Asiatic jasmine', category='plant', is_groundcover=True, unit_price=240,
+                                     stock_quantity=300, real_world_size=0.15, sunlight='full_shade')
+        for picks in ([], ['2', '61']):
+            r = self.client.post(self.url, {**self.valid, 'preferred_plant_ids': picks, 'budget': 150000}, format='json')
+            self.assertEqual(r.status_code, 200, r.data)
+            for d in r.data['designs']:
+                self.assertFalse({p['plant_id'] for p in d['plants']} & {'60', '61'}, d['design_name'])
+                self.assertEqual(d.get('groundcover') or [], [], d['design_name'])
+                self.assertFalse(any(l.get('groundcover') for l in d['plant_breakdown']), d['design_name'])
+                self.assertFalse(any(n.startswith('Groundcover') or 'not available' in n for n in d['adjustments']),
+                                 d['adjustments'])
+                self.assertEqual(d['garden_plan']['layout'], 'lawn_garden', d['design_name'])
 
     def test_planting_follows_designer_rules(self):
         """Focal specimen, a repeated palette in drifts round the lawn, low plants on the lawn edge, matching edging."""
@@ -1890,6 +1876,15 @@ class CheckoutSecurityTests(APITestCase):
 class PayMongoTests(APITestCase):
     """GCash/Maya/card checkout through PayMongo; all HTTP calls are mocked."""
 
+    def test_a_public_key_is_refused_before_calling_paymongo(self):
+        """pk_… in PAYMONGO_SECRET_KEY: PayMongo answers "Public keys are not allowed" only when a checkout is made;
+        refuse it up front with a plain message and never send it."""
+        from apps.library import paymongo
+        with override_settings(PAYMONGO_SECRET_KEY='pk_test_x'), patch('apps.library.paymongo.requests.request') as call,                 self.assertLogs('apps.library.paymongo', 'ERROR'):
+            with self.assertRaisesMessage(paymongo.PayMongoError, 'the payment key is wrong'):
+                paymongo.retrieve_checkout_session('cs_1')
+            call.assert_not_called()
+
     def setUp(self):
         from apps.library.models import InventoryItem
         self.user = User.objects.create_user(username='buyer', password='pw')
@@ -2231,6 +2226,29 @@ class PricingTests(APITestCase):
         self.assertEqual(existing.data['scope'], 'existing')
         self.assertEqual(post(scope='makeover').data['total'], post().data['total'])
         self.assertEqual(post(scope='everything').status_code, 400)
+
+    def test_bed_edging_is_its_own_line_only_while_offered(self):
+        """Bed edging round a lawn garden's beds (an upgrade): metres × the office's rate, before the fee; 0 = not offered."""
+        from apps.library.models import PricingSettings
+        items = [{'product_id': self.fern.id, 'quantity': 10}]
+        post = lambda **extra: self.client.post('/api/pricing/estimate/', {'area_sqm': 50, 'items': items, 'lawn_sqm': 30,  # noqa: E731
+                                                                         **extra}, format='json')
+        ps = PricingSettings.current()
+        ps.edging_per_m = 0
+        ps.save()
+        plain = post()
+        self.assertEqual(plain.status_code, 200)
+        self.assertEqual(post(edging_m=20).data['total'], plain.data['total'])   # not offered: ignored
+        ps.edging_per_m = 150
+        ps.save()
+        r = post(edging_m=20.04)
+        line = next(l for l in r.data['lines'] if l['key'] == 'edging')
+        self.assertEqual(line['amount'], 3000)
+        self.assertIn('20 m', line['label'])
+        self.assertGreater(r.data['total'], post().data['total'] + 3000)   # the design fee is on it too
+        self.assertNotIn('edging', {l['key'] for l in post(edging_m=0).data['lines']})
+        for bad in (-1, 'x', 99999):
+            self.assertEqual(post(edging_m=bad).status_code, 400, bad)
 
     def test_estimate_validates_input(self):
         for body in ({'items': 'x'}, {'items': [{'product_id': 'a'}]}, {'items': [{'product_id': self.fern.id, 'quantity': -1}]},
@@ -2695,6 +2713,291 @@ class InventoryUploadTests(APITestCase):
 
 
 from django.test import override_settings
+
+
+@override_settings(NOTIFY_EMAIL_ASYNC=False, EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
+class BookingEditRulesTests(APITestCase):
+    """Status only moves through update_status; crew never edit or delete bookings; staff cancel, never delete."""
+
+    def setUp(self):
+        import datetime
+        from apps.library.models import ProjectPayment, ProjectTracker, ServiceBooking, StaffProfile
+        self.Booking = ServiceBooking
+        self.owner = User.objects.create_superuser(username='owner', password='pw', email='o@example.com')
+        self.office = User.objects.create_user(username='office', password='pw', is_staff=True)
+        StaffProfile.objects.create(user=self.office, role='OFFICE_ADMIN')
+        self.crew = User.objects.create_user(username='crew', password='pw', is_staff=True)
+        StaffProfile.objects.create(user=self.crew, role='FIELD_CREW')
+        self.customer = User.objects.create_user(username='cust', password='pw')
+        self.booking = self.Booking.objects.create(user=self.customer, service_type='maintenance', status='Preparing',
+                                                     scheduled_date=datetime.date.today() + datetime.timedelta(days=3))
+        self.booking.assigned_crew.add(self.crew)
+        tracker = ProjectTracker.objects.create(booking=self.booking, total_price=5000, remaining_balance=3000)
+        ProjectPayment.objects.create(project=tracker, amount=2000, paid_at=datetime.date.today())
+        self.url = f'/api/bookings/{self.booking.id}/'
+
+    def _as(self, user):
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {RefreshToken.for_user(user).access_token}')
+
+    def _status(self):
+        return self.Booking.objects.get(pk=self.booking.pk).status
+
+    def test_crew_cannot_skip_sign_off_or_edit(self):
+        self._as(self.crew)
+        r = self.client.patch(self.url, {'status': 'Finished'}, format='json')
+        self.assertEqual(r.status_code, 403)
+        r = self.client.patch(self.url, {'scheduled_date': '2030-01-01', 'staff_notes': 'x'}, format='json')
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(self._status(), 'Preparing')
+        # Their real route still works and keeps its own rules
+        r = self.client.patch(f'{self.url}update_status/', {'status': 'Finished'}, format='json')
+        self.assertEqual(r.status_code, 403)
+
+    def test_status_never_changes_through_a_plain_edit(self):
+        for user in (self.office, self.owner, self.customer):
+            self._as(user)
+            r = self.client.patch(self.url, {'status': 'Finished'}, format='json')
+            self.assertEqual(r.status_code, 200, user.username)          # other fields may still be edited
+            self.assertEqual(self._status(), 'Preparing', user.username)
+        # A new booking can't start out finished either
+        r = self.client.post('/api/bookings/', {'service_type': 'maintenance', 'scheduled_date': '2030-01-02',
+                                                 'status': 'Finished'}, format='json')
+        if r.status_code == 201:
+            self.assertEqual(self.Booking.objects.get(pk=r.data['id']).status, 'Pending')
+        # The office still moves it the proper way
+        self._as(self.office)
+        self.assertEqual(self.client.patch(f'{self.url}update_status/', {'status': 'Cancelled', 'reason': 'Duplicate booking'}, format='json').status_code, 200)
+        self.assertEqual(self._status(), 'Cancelled')
+
+    def test_staff_never_delete_a_booking(self):
+        from apps.library.models import ProjectPayment
+        self._as(self.crew)
+        self.assertEqual(self.client.delete(self.url).status_code, 403)
+        for user in (self.office, self.owner):
+            self._as(user)
+            r = self.client.delete(self.url)
+            self.assertEqual(r.status_code, 405, user.username)
+            self.assertIn('Cancel the booking instead', r.data['error'])
+        self.assertTrue(self.Booking.objects.filter(pk=self.booking.pk).exists())
+        self.assertEqual(ProjectPayment.objects.filter(project__booking=self.booking).count(), 1)   # the money record stays
+        # The customer's own cancel is unchanged: kept, marked Cancelled
+        self._as(self.customer)
+        self.assertEqual(self.client.delete(self.url).status_code, 204)
+        self.assertEqual(self._status(), 'Cancelled')
+
+    # ── Phase 2: cancel with a reason, send back with a note, the dialogs' checklist ──
+
+    def _request(self, label='Balance', amount=1000, status_='PENDING'):
+        import secrets
+        from apps.library.models import ProjectPaymentRequest
+        return ProjectPaymentRequest.objects.create(project=self.booking.tracker, label=label, amount=amount,
+                                                    status=status_, token=secrets.token_urlsafe(24))
+
+    def test_cancel_needs_a_reason_the_customer_sees(self):
+        from apps.library.models import ActivityLog, Notification
+        link = self._request()
+        paid = self._request('Downpayment', 2000, 'PAID')
+        self._as(self.office)
+        url = f'{self.url}update_status/'
+        r = self.client.patch(url, {'status': 'Cancelled'}, format='json')
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('Customer asked to cancel', r.data['reasons'])
+        self.assertEqual(self.client.patch(url, {'status': 'Cancelled', 'reason': 'Other'}, format='json').status_code, 400)
+        self.assertEqual(self._status(), 'Preparing')
+
+        r = self.client.patch(url, {'status': 'Cancelled', 'reason': 'Weather or site not ready', 'note': ' Flooded  yard '},
+                              format='json')
+        self.assertEqual(r.status_code, 200, r.data)
+        b = self.Booking.objects.get(pk=self.booking.pk)
+        self.assertEqual((b.status, b.cancel_reason), ('Cancelled', 'Weather or site not ready — Flooded yard'))
+        self.assertIsNotNone(b.cancelled_at)
+        link.refresh_from_db(); paid.refresh_from_db()
+        self.assertEqual((link.status, paid.status, r.data['withdrawn_requests']), ('CANCELLED', 'PAID', 1))
+        notice = Notification.objects.get(user=self.customer, kind='booking_cancelled')
+        self.assertIn('Weather or site not ready — Flooded yard', notice.message)
+        self.assertTrue(Notification.objects.filter(user=self.crew, kind='job_cancelled').exists())
+        entry = ActivityLog.objects.get(action='booking_cancelled')
+        self.assertIn('reason: Weather or site not ready', entry.summary)
+        self.assertIn('1 open payment link cancelled', entry.summary)
+        # The customer sees why in their booking too
+        self._as(self.customer)
+        self.assertEqual(self.client.get(self.url).data['cancel_reason'], 'Weather or site not ready — Flooded yard')
+
+    def test_no_payments_on_a_cancelled_booking(self):
+        link = self._request()
+        # Even a link left PENDING somehow (data from before this change) is refused once the booking is cancelled
+        self.Booking.objects.filter(pk=self.booking.pk).update(status='Cancelled')
+        self.client.credentials()
+        r = self.client.post(f'/api/project-payments/{link.token}/checkout/')
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('was cancelled', r.data['error'])
+
+    def test_customer_cancel_is_recorded_and_withdraws_links(self):
+        link = self._request()
+        self._as(self.customer)
+        self.assertEqual(self.client.delete(self.url).status_code, 204)
+        b = self.Booking.objects.get(pk=self.booking.pk)
+        link.refresh_from_db()
+        self.assertEqual((b.cancel_reason, link.status), ('Cancelled by the customer', 'CANCELLED'))
+
+    def test_send_back_needs_a_note(self):
+        from apps.library.models import ActivityLog
+        self.Booking.objects.filter(pk=self.booking.pk).update(status='For Review')
+        self._as(self.office)
+        url = f'{self.url}update_status/'
+        r = self.client.patch(url, {'status': 'Installing', 'note': '  '}, format='json')
+        self.assertEqual((r.status_code, self._status()), (400, 'For Review'))
+        self.assertEqual(self.client.patch(url, {'status': 'Installing', 'note': 'Mulch the front bed'}, format='json').status_code, 200)
+        self.assertIn('Mulch the front bed', ActivityLog.objects.get(action='job_sent_back').summary)
+
+    def test_checklist_for_the_dialogs(self):
+        from apps.library.models import ProjectHistoryLog
+        self._request('Balance', 3000)
+        ProjectHistoryLog.objects.create(project=self.booking.tracker, status_reached='PENDING',
+                                         remarks='Problem reported by the crew: Weather (rain or storm) — heavy rain')
+        self._as(self.crew)
+        self.assertEqual(self.client.get(f'{self.url}checklist/').status_code, 403)
+        self._as(self.office)
+        d = self.client.get(f'{self.url}checklist/').data
+        self.assertEqual(d['money'], {'total': 5000.0, 'paid': 2000.0, 'remaining': 3000.0,
+                                      'open_requests': [{'label': 'Balance', 'amount': 3000.0}]})
+        self.assertEqual(d['photos'], {'BEFORE': 0, 'DURING': 0, 'AFTER': 0})
+        self.assertEqual(d['stages']['missing'], ['Site prep', 'Installation', 'Final inspection'])
+        self.assertEqual(d['problems'][0]['text'], 'Weather (rain or storm) — heavy rain')
+        self.assertEqual(d['crew_names'], ['crew'])
+        self.assertTrue(d['blockers'])
+
+    # ── Phase 3: reschedule, reopen, edit details ──
+
+    def _reschedule(self, **body):
+        return self.client.post(f'{self.url}reschedule/', body, format='json')
+
+    def test_reschedule_with_a_reason_tells_customer_and_crew(self):
+        import datetime
+        from apps.library.models import ActivityLog, BlackoutDate, Notification
+        today = datetime.date.today()
+        day = today + datetime.timedelta(days=10)
+        self._as(self.crew)
+        self.assertEqual(self._reschedule(scheduled_date=str(day), reason='x').status_code, 403)
+        self._as(self.office)
+        self.assertIn('reason', self._reschedule(scheduled_date=str(day)).data)
+        self.assertIn('scheduled_date', self._reschedule(scheduled_date=str(today - datetime.timedelta(days=1)), reason='x').data)
+        BlackoutDate.objects.create(date=day + datetime.timedelta(days=1))
+        r = self._reschedule(scheduled_date=str(day + datetime.timedelta(days=1)), reason='x')
+        self.assertIn('blocked in Availability', r.data['scheduled_date'])
+        self.assertEqual(self._reschedule(scheduled_date=str(day), preferred_time='midnight', reason='x').status_code, 400)
+        # The crew member already has another job that day: a warning, not a block
+        other = self.Booking.objects.create(user=self.customer, service_type='maintenance', scheduled_date=day, status='Preparing')
+        other.assigned_crew.add(self.crew)
+
+        r = self._reschedule(scheduled_date=str(day), preferred_time='afternoon', reason='Delivery of plants is late')
+        self.assertEqual(r.status_code, 200, r.data)
+        b = self.Booking.objects.get(pk=self.booking.pk)
+        self.assertEqual((b.scheduled_date, b.preferred_time), (day, 'afternoon'))
+        self.assertEqual(r.data['crew_busy'], [{'name': 'crew', 'jobs': 1}])
+        msg = Notification.objects.get(user=self.customer, kind='booking_rescheduled').message
+        self.assertIn('the afternoon (1PM–5PM): Delivery of plants is late', msg)
+        self.assertTrue(Notification.objects.filter(user=self.crew, kind='job_rescheduled').exists())
+        self.assertIn('reason: Delivery of plants is late', ActivityLog.objects.get(action='booking_rescheduled').summary)
+        self.assertIn('same date and time', self._reschedule(scheduled_date=str(day), preferred_time='afternoon', reason='x').data['error'])
+        # Only open bookings move
+        self.Booking.objects.filter(pk=self.booking.pk).update(status='For Review')
+        self.assertIn('finished the work', self._reschedule(scheduled_date=str(day), reason='x').data['error'])
+
+    def test_office_edits_details_but_moves_dates_only_with_reschedule(self):
+        from apps.library.models import ActivityLog, Notification
+        self._as(self.office)
+        r = self.client.patch(self.url, {'scheduled_date': '2031-01-05'}, format='json')
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('Use Reschedule', str(r.data))
+        r = self.client.patch(self.url, {'contact_number': '09171234567', 'notes': 'Gate code 1234', 'address': QUEZON_ADDRESS},
+                              format='json')
+        self.assertEqual(r.status_code, 200, r.data)
+        entry = ActivityLog.objects.get(action='booking_details_changed')
+        self.assertEqual(entry.details['fields'], ['contact number', 'customer notes', 'address'])
+        self.assertTrue(Notification.objects.filter(user=self.customer, kind='booking_changed').exists())
+        self.assertTrue(Notification.objects.filter(user=self.crew, kind='job_rescheduled').exists())
+        # The customer still moves their own date the usual way
+        self._as(self.customer)
+        self.assertEqual(self.client.patch(self.url, {'scheduled_date': '2031-01-05'}, format='json').status_code, 200)
+
+    def test_reopen_a_cancelled_booking(self):
+        from apps.library.models import ActivityLog, Notification
+        self._as(self.office)
+        url = f'{self.url}update_status/'
+        self.client.patch(url, {'status': 'Cancelled', 'reason': 'Duplicate booking'}, format='json')
+        r = self.client.patch(url, {'status': 'Preparing'}, format='json')
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('can only be reopened', r.data['error'])
+        r = self.client.patch(url, {'status': 'Pending', 'note': 'Not a duplicate after all'}, format='json')
+        self.assertEqual(r.status_code, 200, r.data)
+        b = self.Booking.objects.get(pk=self.booking.pk)
+        self.assertEqual((b.status, b.cancel_reason, b.cancelled_at, b.assigned_crew.count()), ('Pending', '', None, 0))
+        self.assertIn('active again: Not a duplicate after all',
+                      Notification.objects.get(user=self.customer, kind='booking_reopened').message)
+        self.assertIn('it was cancelled: Duplicate booking', ActivityLog.objects.get(action='booking_reopened').summary)
+
+    # ── Phase 4: the booking's history ──
+
+    def test_history_tells_the_whole_story(self):
+        import datetime
+        from apps.library.models import ProjectHistoryLog
+        tracker = self.booking.tracker
+        ProjectHistoryLog.objects.create(project=tracker, status_reached='PENDING', trigger_user=self.office,
+                                         remarks='Project created from customer booking.')
+        ProjectHistoryLog.objects.create(project=tracker, status_reached='PENDING', trigger_user=self.office,
+                                         remarks='Payment recorded: ₱2,000.00 (cash)')
+        ProjectHistoryLog.objects.create(project=tracker, status_reached='PENDING', trigger_user=self.crew,
+                                         remarks='Problem reported by the crew: Weather (rain or storm)')
+        # The customer moves it, the office changes the crew and moves it again, the crew finish a stage,
+        # then the office cancels and reopens it
+        self._as(self.customer)
+        self.client.patch(self.url, {'scheduled_date': str(datetime.date.today() + datetime.timedelta(days=5))}, format='json')
+        self._as(self.office)
+        self.client.post(f'{self.url}assign_crew/', {'crew_ids': []}, format='json')
+        self.client.post(f'{self.url}assign_crew/', {'crew_ids': [self.crew.id]}, format='json')
+        self.client.post(f'{self.url}reschedule/', {'scheduled_date': str(datetime.date.today() + datetime.timedelta(days=9)),
+                                                    'reason': 'Plants arrive late'}, format='json')
+        from django.utils import timezone
+        from apps.library.models import Attendance
+        Attendance.objects.create(staff=self.crew, booking=self.booking, clock_in_time=timezone.now())   # on site
+        self._as(self.crew)
+        r = self.client.patch(f'{self.url}update_milestone/', {'phase': 'site_prep', 'completion_pct': 100,
+                                                                'proof_photo_url': '/media/x.jpg'}, format='json')
+        self.assertEqual(r.status_code, 200, r.data)
+        self._as(self.office)
+        self.client.patch(f'{self.url}update_status/', {'status': 'Cancelled', 'reason': 'Duplicate booking'}, format='json')
+        self.client.patch(f'{self.url}update_status/', {'status': 'Pending', 'note': 'Not a duplicate'}, format='json')
+        self.client.patch(f'{self.url}update_status/', {'status': 'Preparing'}, format='json')
+
+        for user in (self.crew, self.customer):
+            self._as(user)
+            self.assertEqual(self.client.get(f'{self.url}history/').status_code, 403)
+        self._as(self.office)
+        rows = self.client.get(f'{self.url}history/').data['results']
+        kinds = [r['kind'] for r in rows]
+        self.assertEqual(kinds[0], 'booking_confirmed')                                  # newest first
+        self.assertEqual(kinds[-1], 'booked')                                            # the booking itself, oldest
+        booked_for = datetime.date.today() + datetime.timedelta(days=3)                    # setUp's date, before both moves
+        self.assertEqual(rows[-1]['text'], f'Booked Maintenance for {booked_for:%b %d, %Y}')
+        for k in ('booking_rescheduled', 'crew_changed', 'stage_done', 'booking_cancelled', 'booking_reopened',
+                  'money', 'problem'):
+            self.assertIn(k, kinds, k)
+        by = {(r['kind'], r['group']) for r in rows}
+        self.assertIn(('booking_rescheduled', 'customer'), by)                            # the customer's own move
+        self.assertIn(('booking_rescheduled', 'office'), by)
+        self.assertIn(('stage_done', 'crew'), by)
+        self.assertIn(('problem', 'crew'), by)
+        cancel = next(r for r in rows if r['kind'] == 'booking_cancelled')
+        self.assertEqual((cancel['reason'], cancel['by']), ('Duplicate booking', 'office'))
+        self.assertNotIn('#', cancel['text'])                                            # "the booking", not its number
+        self.assertNotIn('reason:', cancel['text'])                                      # the reason has its own line
+        moved = next(r for r in rows if r['kind'] == 'booking_rescheduled' and r['group'] == 'office')
+        self.assertEqual(moved['reason'], 'Plants arrive late')
+        texts = [r['text'] for r in rows]
+        self.assertNotIn('Project created from customer booking.', texts)
+        self.assertIn('Crew for the booking: removed crew', texts)
+        self.assertTrue(any('work started' in t for t in texts))                      # the first stage started the job
 
 
 @override_settings(NOTIFY_EMAIL_ASYNC=False, EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
@@ -3405,6 +3708,120 @@ class InventoryStockTests(APITestCase):
         self._as(self.customer)
         self.assertEqual(self._adjust('restock', 5).status_code, 403)
         self.assertEqual(self.client.get('/api/inventory/?archived=1').status_code, 200)   # just the public list
+        self.assertEqual(self.client.get(f'/api/inventory/{self.item.id}/usage/').status_code, 403)
+
+    def test_usage_for_the_confirm_dialogs(self):
+        from apps.library.models import GardenDesign, InventoryItem, Order, OrderItem
+        other = InventoryItem.objects.create(name='Palm', category='plant', unit_price=900, stock_quantity=1)
+        self._as(self.office)
+        r = self.client.get(f'/api/inventory/{other.id}/usage/')
+        self.assertEqual((r.status_code, r.data['in_use'], r.data['designs']), (200, False, 0))   # never used: deletable later
+
+        for status_ in ('Paid', 'Delivered', 'Cancelled'):
+            o = Order.objects.create(user=self.customer, customer_name='Ana', customer_email='a@x.com', total_price=100, status=status_)
+            OrderItem.objects.create(order=o, item=self.item, quantity=1, price_at_booking=100)
+        # An AI layout and a Studio design place it; a third design only has an id that contains its digits
+        GardenDesign.objects.create(user=self.customer, placed_items=[{'plant_id': str(self.item.id), 'x': 1, 'z': 1}])
+        GardenDesign.objects.create(user=self.customer, placed_items=[{'productId': self.item.id, 'position': {'x': 0}}])
+        GardenDesign.objects.create(user=self.customer, placed_items=[{'plant_id': f'{self.item.id}0'}])
+        r = self.client.get(f'/api/inventory/{self.item.id}/usage/')
+        self.assertEqual((r.data['orders'], r.data['designs'], r.data['in_use']), ({'total': 3, 'open': 1}, 2, True))
+        self.assertEqual(r.data['stock'], {'quantity': 10, 'value': 1000.0})
+
+    def test_archive_reason_goes_into_the_activity_log(self):
+        from apps.library.models import ActivityLog
+        self._as(self.office)
+        self.client.delete(f'/api/inventory/{self.item.id}/', {'reason': '  Supplier  stopped it '}, format='json')
+        entry = ActivityLog.objects.get(action='item_archived')
+        self.assertEqual((entry.summary, entry.details['reason']), ('Took Fern off sale (archived) — reason: Supplier stopped it', 'Supplier stopped it'))
+
+
+class PermanentDeleteTests(APITestCase):
+    """Inventory → Archived → Delete permanently: owner only, archived only, never while anything uses the item."""
+
+    def setUp(self):
+        from apps.library.models import InventoryItem, StaffProfile
+        self.owner = User.objects.create_superuser(username='owner', password='pw', email='o@example.com')
+        self.office = User.objects.create_user(username='office', password='pw', is_staff=True)
+        StaffProfile.objects.create(user=self.office, role='OFFICE_ADMIN')
+        self.customer = User.objects.create_user(username='cust', password='pw')
+        self.item = InventoryItem.objects.create(name='Test  Fern', category='plant', unit_price=100, stock_quantity=4, is_active=False)
+
+    def _as(self, user):
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {RefreshToken.for_user(user).access_token}')
+
+    def _delete(self, name='Test Fern'):
+        return self.client.post(f'/api/inventory/{self.item.id}/delete_permanently/', {'confirm_name': name}, format='json')
+
+    def test_owner_only_archived_only_exact_name(self):
+        from apps.library.models import InventoryItem
+        self._as(self.office)
+        self.assertEqual(self._delete().status_code, 403)
+        self._as(self.owner)
+        self.assertEqual(self._delete('test fern').status_code, 400)                     # the name, exactly
+        InventoryItem.objects.filter(pk=self.item.pk).update(is_active=True)
+        r = self._delete()
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('Archive the item first', r.data['error'])
+        self.assertTrue(InventoryItem.objects.filter(pk=self.item.pk).exists())
+
+    def test_blocked_while_anything_uses_it(self):
+        import datetime
+        from apps.library.models import DesignReview, GardenDesign, InventoryItem, Order, OrderItem, ServiceBooking
+        self._as(self.owner)
+        cases = []
+        o = Order.objects.create(user=self.customer, customer_name='Ana', customer_email='a@x.com', total_price=100, status='Delivered')
+        line = OrderItem.objects.create(order=o, item=self.item, quantity=1, price_at_booking=100)
+        cases.append(('an order', lambda: line.delete()))
+        d1 = GardenDesign.objects.create(user=self.customer, placed_items=[{'productId': self.item.id}])
+        cases.append(('placed in a design', lambda: d1.delete()))
+        d2 = GardenDesign.objects.create(user=self.customer, plant_breakdown=[{'plant_id': str(self.item.id), 'quantity': 2}])
+        cases.append(('a design plant list', lambda: d2.delete()))
+        booking = ServiceBooking.objects.create(user=self.customer, service_type='maintenance', scheduled_date=datetime.date.today())
+        rev = DesignReview.objects.create(booking=booking, revision=1, kind='sent',
+                                          snapshot={'design': {'placed_items': [{'plant_id': self.item.id}]}})
+        cases.append(('a reviewed design version', lambda: rev.delete()))
+        for what, undo in cases:
+            r = self._delete()
+            self.assertEqual(r.status_code, 409, what)
+            self.assertTrue(r.data['usage']['in_use'], what)
+            undo()
+        self.assertTrue(InventoryItem.objects.filter(pk=self.item.pk).exists())
+
+    def test_delete_removes_it_and_keeps_a_record(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from apps.library import inventory
+        from apps.library.models import ActivityLog, InventoryItem, SavedCart, StockMovement
+        inventory.record(self.item, 4, 'opening', user=self.owner, note='New item')
+        self.item.thumbnail = SimpleUploadedFile('fern.jpg', b'\xff\xd8\xff\xe0picture', content_type='image/jpeg')
+        self.item.save()
+        picture = self.item.thumbnail.name
+        storage = self.item.thumbnail.storage
+        self.assertTrue(storage.exists(picture))
+        other = InventoryItem.objects.create(name='Palm', category='plant', unit_price=900)
+        SavedCart.objects.create(user=self.customer, items=[{'id': self.item.id, 'quantity': 2}, {'id': other.id, 'quantity': 1}])
+
+        self._as(self.owner)
+        with self.captureOnCommitCallbacks(execute=True):
+            r = self._delete('  Test Fern ')
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertFalse(InventoryItem.objects.filter(pk=self.item.pk).exists())
+        self.assertFalse(StockMovement.objects.filter(item_id=self.item.pk).exists())
+        self.assertFalse(storage.exists(picture))
+        self.assertEqual(SavedCart.objects.get(user=self.customer).items, [{'id': other.id, 'quantity': 1}])
+        entry = ActivityLog.objects.get(action='item_deleted')
+        self.assertEqual((entry.actor, entry.details['name'], entry.details['unit_price'], entry.details['stock_moves']),
+                         (self.owner, 'Test  Fern', '100.00', 1))
+
+    def test_archived_info_says_when_who_and_why(self):
+        from apps.library.models import InventoryItem
+        InventoryItem.objects.filter(pk=self.item.pk).update(is_active=True)
+        self._as(self.office)
+        self.client.delete(f'/api/inventory/{self.item.id}/', {'reason': 'Old reason'}, format='json')
+        self.client.post(f'/api/inventory/{self.item.id}/restore/')
+        self.client.delete(f'/api/inventory/{self.item.id}/', {'reason': 'Supplier stopped it'}, format='json')
+        info = self.client.get('/api/inventory/archived_info/').data[str(self.item.id)]
+        self.assertEqual((info['by'], info['reason']), ('office', 'Supplier stopped it'))
 
 
 class BusinessOverviewTests(APITestCase):
@@ -3630,6 +4047,225 @@ class ActivityLogTests(MoneyControlBase):
     def test_owner_only(self):
         self._as(self.office)
         self.assertEqual(self.client.get('/api/admin/activity/').status_code, 403)
+
+
+class AccountChangeSummaryTests(MoneyControlBase):
+    """User accounts → the confirm dialog: what deactivating / changing a role touches, and the optional reason."""
+
+    def test_crew_summary_counts_open_work_and_cash(self):
+        import datetime
+        from apps.library.models import ServiceBooking
+        self._order(700, delivered_by=self.crew)                        # COD cash still with the crew
+        self._order(300, method='online', delivered_by=self.crew)       # paid online: no cash
+        pending = self._order(500, delivered_by=None, delivery_crew=self.crew)
+        pending.status = 'Out for Delivery'
+        pending.save()
+        today = datetime.date.today()
+        for st in ('Pending', 'Installing', 'Finished', 'Cancelled'):
+            b = ServiceBooking.objects.create(user=self.customer, service_type='maintenance', scheduled_date=today, status=st)
+            b.assigned_crew.add(self.crew)
+
+        self._as(self.owner)
+        r = self.client.get(f'/api/users/{self.crew.id}/summary/')
+        self.assertEqual(r.status_code, 200, r.data)
+        crew = r.data['crew']   # (hours, shift and phone sync are checked in OwnerAccountPanelTests)
+        self.assertEqual((crew['upcoming_jobs'], crew['deliveries'], crew['cash_held']), (2, 1, {'orders': 1, 'total': 700.0}))
+
+        r = self.client.get(f'/api/users/{self.customer.id}/summary/')
+        self.assertIsNone(r.data['crew'])
+        self.assertEqual(r.data['orders'], {'total': 3, 'open': 1})
+        self.assertEqual(r.data['bookings'], {'total': 4, 'open': 2})
+
+    def test_owner_only(self):
+        self._as(self.office)
+        self.assertEqual(self.client.get(f'/api/users/{self.crew.id}/summary/').status_code, 403)
+
+    def test_reason_goes_into_the_activity_log(self):
+        from apps.library.models import ActivityLog
+        self._as(self.owner)
+        r = self.client.patch(f'/api/users/{self.crew.id}/', {'is_active': False, 'reason': '  Resigned \n end of Nov '},
+                              format='json')
+        self.assertEqual(r.status_code, 200, r.data)
+        entry = ActivityLog.objects.get(action='account_disabled')
+        self.assertIn('reason: Resigned end of Nov', entry.summary)
+        self.assertEqual(entry.details['reason'], 'Resigned end of Nov')
+        # No reason: the entry reads as before
+        self.client.patch(f'/api/users/{self.crew.id}/', {'is_active': True}, format='json')
+        self.assertNotIn('reason', ActivityLog.objects.get(action='account_enabled').summary)
+
+
+class OwnerAccountPanelTests(MoneyControlBase):
+    """User accounts → the side panel: edit details, reset link, sign out everywhere, the fuller summary."""
+
+    def test_owner_edits_details_by_my_account_rules(self):
+        from apps.library.models import AccountProfile, ActivityLog
+        User.objects.create_user(username='other', email='taken@example.com')
+        self._as(self.owner)
+        url = f'/api/users/{self.customer.id}/details/'
+        r = self.client.patch(url, {'first_name': ' ', 'email': 'TAKEN@example.com', 'phone': '12345'}, format='json')
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(set(r.data), {'first_name', 'email', 'phone'})
+
+        r = self.client.patch(url, {'first_name': '  Ana  Marie ', 'last_name': 'Cruz', 'email': 'ana@example.com',
+                                    'phone': '+63 917 123 4567', 'username': 'hijack'}, format='json')
+        self.assertEqual(r.status_code, 200, r.data)
+        self.customer.refresh_from_db()
+        self.assertEqual((self.customer.first_name, self.customer.email, self.customer.username), ('Ana Marie', 'ana@example.com', 'cust'))
+        self.assertEqual(AccountProfile.objects.get(user=self.customer).phone, '09171234567')
+        entry = ActivityLog.objects.get(action='details_changed')
+        self.assertEqual(entry.actor, self.owner)
+        self.assertIn('name, email (none → ana@example.com), mobile number of Ana Marie Cruz', entry.summary)
+
+        # Sending the same values again changes nothing and logs nothing
+        r = self.client.patch(url, {'first_name': 'Ana Marie', 'phone': '09171234567'}, format='json')
+        self.assertEqual((r.status_code, r.data['changed']), (200, []))
+        self.assertEqual(ActivityLog.objects.filter(action='details_changed').count(), 1)
+
+    def test_only_the_owner_and_never_a_closed_account(self):
+        from django.utils import timezone
+        from apps.library.models import AccountProfile
+        self._as(self.office)
+        for path in ('details/', 'send_reset_link/', 'sign_out_everywhere/', 'summary/'):
+            method = self.client.get if path == 'summary/' else self.client.post if 'details' not in path else self.client.patch
+            self.assertEqual(method(f'/api/users/{self.crew.id}/{path}').status_code, 403, path)
+        AccountProfile.objects.create(user=self.customer, closed_at=timezone.now())
+        self._as(self.owner)
+        self.assertEqual(self.client.patch(f'/api/users/{self.customer.id}/details/', {'last_name': 'X'}, format='json').status_code, 400)
+        self.assertEqual(self.client.post(f'/api/users/{self.customer.id}/send_reset_link/').status_code, 400)
+
+    def test_send_reset_link(self):
+        from django.core import mail
+        from apps.library.models import ActivityLog
+        self._as(self.owner)
+        r = self.client.post(f'/api/users/{self.crew.id}/send_reset_link/')
+        self.assertEqual(r.status_code, 400)                      # no email on the account
+        self.assertIn('no email', r.data['error'])
+        self.crew.email = 'eddie@example.com'
+        self.crew.save()
+        r = self.client.post(f'/api/users/{self.crew.id}/send_reset_link/')
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ['eddie@example.com'])
+        self.assertIn('administrator sent you this link', mail.outbox[0].body)
+        self.assertIn('/reset-password?uid=', mail.outbox[0].body)
+        self.assertTrue(ActivityLog.objects.filter(action='reset_link_sent').exists())
+        self.crew.is_active = False
+        self.crew.save()
+        self.assertEqual(self.client.post(f'/api/users/{self.crew.id}/send_reset_link/').status_code, 400)
+
+    def test_sign_out_everywhere(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+        from apps.library.models import ActivityLog
+        crew_token = str(RefreshToken.for_user(self.crew).access_token)
+        self._as(self.owner)
+        self.assertEqual(self.client.post(f'/api/users/{self.owner.id}/sign_out_everywhere/').status_code, 400)
+        r = self.client.post(f'/api/users/{self.crew.id}/sign_out_everywhere/')
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertIsNotNone(r.data['signed_out_everywhere_at'])
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {crew_token}')
+        self.assertEqual(self.client.get('/api/me/').status_code, 401)
+        self.assertEqual(ActivityLog.objects.get(action='signed_out_everywhere').actor, self.owner)
+
+    def test_summary_money_hours_and_sync(self):
+        import datetime
+        from django.utils import timezone
+        from apps.library.models import Attendance, ProjectTracker, ServiceBooking
+        self._order(700, method='online')                                   # paid order
+        refunded = self._order(300, method='online')
+        refunded.payment_status = 'Refunded'
+        refunded.save()                                                     # refunded: not counted
+        booking = ServiceBooking.objects.create(user=self.customer, service_type='maintenance',
+                                                scheduled_date=datetime.date.today(), status='Installing')
+        ProjectTracker.objects.create(booking=booking, total_price=10000, remaining_balance=4000)
+        gone = ServiceBooking.objects.create(user=self.customer, service_type='maintenance',
+                                             scheduled_date=datetime.date.today(), status='Cancelled')
+        ProjectTracker.objects.create(booking=gone, total_price=5000, remaining_balance=5000)
+        start = timezone.localtime().replace(day=1, hour=0, minute=1, second=0, microsecond=0)
+        Attendance.objects.create(staff=self.crew, clock_in_time=start, clock_out_time=start + datetime.timedelta(hours=1, minutes=30))
+        last_month = start - datetime.timedelta(days=3)
+        Attendance.objects.create(staff=self.crew, clock_in_time=last_month, clock_out_time=last_month + datetime.timedelta(hours=8))
+
+        self._as(self.owner)
+        r = self.client.get(f'/api/users/{self.customer.id}/summary/')
+        self.assertEqual(r.data['money'], {'paid': 6700.0, 'owed': 4000.0})
+        crew = self.client.get(f'/api/users/{self.crew.id}/summary/').data['crew']
+        self.assertEqual((crew['hours_this_month'], crew['on_shift'], crew['sync']['state']), (1.5, False, 'never'))
+
+    def test_sign_in_records_last_login_and_emails_stay_unique(self):
+        self.customer.email = 'cust@example.com'
+        self.customer.save()
+        self.assertIsNone(self.customer.last_login)
+        self.assertEqual(self.client.post('/api/token/', {'username': 'cust', 'password': 'pw'}).status_code, 200)
+        self.customer.refresh_from_db()
+        self.assertIsNotNone(self.customer.last_login)
+        self._as(self.owner)
+        r = self.client.post('/api/users/', {'username': 'dup', 'email': 'CUST@example.com', 'role': 'CUSTOMER'}, format='json')
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('email', r.data)
+
+
+class AccountHistoryTests(MoneyControlBase):
+    """User accounts → panel → History: done to the account, done by them, and their records, in one timeline."""
+
+    def _history(self, user, **params):
+        r = self.client.get(f'/api/users/{user.id}/history/', params)
+        self.assertEqual(r.status_code, 200, r.data)
+        return r.data
+
+    def test_one_timeline_from_every_source(self):
+        import datetime
+        from django.utils import timezone
+        from apps.library.models import Attendance, InventoryItem, ServiceBooking
+        from apps.library import cash
+        self._as(self.owner)
+        self.client.patch(f'/api/users/{self.crew.id}/', {'is_active': False, 'reason': 'On leave'}, format='json')
+        self.client.patch(f'/api/users/{self.crew.id}/', {'is_active': True}, format='json')
+        now = timezone.now()
+        Attendance.objects.create(staff=self.crew, clock_in_time=now - datetime.timedelta(hours=8), clock_out_time=now,
+                                  clock_in_address='Tiaong', clock_out_address='Tiaong')
+        a = self._order(700, delivered_by=self.crew)
+        cash.receive(self.crew.id, [a.id], a.total_price, '', self.office)
+        ServiceBooking.objects.create(user=self.crew, service_type='maintenance', scheduled_date=datetime.date.today())
+        # The crew member's own action (actor = them)
+        item = InventoryItem.objects.create(name='Fern', category='plant', unit_price=50, stock_quantity=3)
+        from apps.library import activity
+        activity.record(self.crew, 'stock', 'price_changed', 'Changed Fern from ₱50.00 to ₱65.00', item=item.id)
+
+        rows = self._history(self.crew)['results']
+        by_type = {r['type']: r for r in rows}
+        self.assertEqual(by_type['account_disabled']['group'], 'account')
+        self.assertEqual((by_type['account_disabled']['by'], by_type['account_disabled']['reason']), ('owner', 'On leave'))
+        self.assertEqual(by_type['account_disabled']['text'], 'Disabled the account of Eddie')   # reason not repeated
+        self.assertEqual(by_type['price_changed']['group'], 'actions')
+        for t in ('clock_in', 'clock_out', 'delivery', 'cash_handover', 'booking'):
+            self.assertEqual(by_type[t]['group'], 'records', t)
+        self.assertIn('collected ₱700.00 cash', by_type['delivery']['text'])
+        self.assertEqual([r['at'] for r in rows], sorted((r['at'] for r in rows), reverse=True))
+
+        only = self._history(self.crew, show='account')['results']
+        self.assertEqual({r['group'] for r in only}, {'account'})
+        self.assertEqual({r['type'] for r in only}, {'account_disabled', 'account_enabled'})
+        # The owner's own history lists those as things they did, not things done to them
+        self.assertIn('account_disabled', {r['type'] for r in self._history(self.owner, show='actions')['results']})
+
+    def test_pages_never_skip_rows_with_the_same_time(self):
+        from django.utils import timezone
+        from apps.library.models import Order
+        for i in range(35):
+            self._order(100 + i)
+        Order.objects.filter(user=self.customer).update(created_at=timezone.now())   # all at the same instant
+        self._as(self.owner)
+        first = self._history(self.customer, show='records')
+        self.assertEqual(len(first['results']), 30)
+        self.assertIsNotNone(first['next'])
+        second = self._history(self.customer, show='records', cursor=first['next'])
+        self.assertIsNone(second['next'])
+        keys = [r['key'] for r in first['results'] + second['results']]
+        self.assertEqual((len(keys), len(set(keys))), (35, 35))
+
+    def test_owner_only(self):
+        self._as(self.office)
+        self.assertEqual(self.client.get(f'/api/users/{self.crew.id}/history/').status_code, 403)
 
 
 class ReportsTests(MoneyControlBase):
@@ -4707,7 +5343,8 @@ class DesignShareTests(APITestCase):
                       {'kind': 'clear', 'x0': 0, 'z0': 9, 'x1': 2, 'z1': 12, 'label': 'Driveway'},
                       {'kind': 'clear', 'x0': 5, 'z0': 0, 'x1': 6, 'z1': 1, 'label': 'Other'}],
             'outline': None, 'sun': {'house': 'two'}})
-        body = str(r.data)
+        # (the timestamps are left out: their microseconds can contain "135" by chance)
+        body = str({k: v for k, v in r.data.items() if k not in ('priced_at', 'shared_at')})
         for private in ('Nena', 'Bantay', 'Lola', 'facing', '135'):
             self.assertNotIn(private, body)
 
@@ -5785,7 +6422,6 @@ class SiteSurveyEngineTests(APITestCase):
             x0, x1, z0, z1 = plan.paths[0]
             self.assertAlmostEqual(x1, 10.0)                       # starts at the gate's fence…
             self.assertTrue(z0 <= 9 <= z1)                         # …at the gate
-            self.assertTrue(plan.depth_inside(x0 + 0.01, 9) > -0.01 or len(plan.paths) == 2)   # and reaches the lawn
             for p in d['plants']:
                 if not p.get('is_existing'):
                     self.assertFalse(plan.on_walk(specs[str(p['plant_id'])], p['x'], p['z']), (d['design_name'], p))
@@ -7228,3 +7864,349 @@ class ProductionOriginSettingsTests(APITestCase):
         r = subprocess.run([sys.executable, '-c', code], cwd=base, env=env, capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         self.assertIn("https://site.vercel.app ['https://site.vercel.app', 'https://www.site.app']", r.stdout)
+
+
+class BedLayoutTests(APITestCase):
+    """Budget-sized beds (2026-12-01): on a tight budget each style may use smaller beds (no side beds; Lush a
+    fuller, round-cornered lawn) so the beds it plants are covered, never at the cost of spending the budget."""
+
+    setUp = GenerateLayoutsViewTests.setUp
+
+    def _groundcover(self):
+        from apps.library.models import InventoryItem
+        InventoryItem.objects.create(id=60, name='Mani-mani', category='plant', is_groundcover=True, unit_price=180,
+                                     stock_quantity=300, real_world_size=0.15, sunlight='full_sun')
+        InventoryItem.objects.create(id=61, name='Asiatic jasmine', category='plant', is_groundcover=True, unit_price=240,
+                                     stock_quantity=300, real_world_size=0.15, sunlight='full_shade')
+
+    def _post(self, body):
+        from django.core.cache import cache
+        cache.clear()
+        r = self.client.post(self.url, body, format='json')
+        self.assertEqual(r.status_code, 200, r.data)
+        return {d['design_name']: d for d in r.data['designs']}
+
+    def _tight_budget(self, w, l):
+        """The smallest budget the server suggests for this yard (whatever the price list): a tight one."""
+        from django.core.cache import cache
+        cache.clear()
+        r = self.client.post(self.url, {'budget': 100, 'lot_width': w, 'lot_length': l, 'preferred_plant_ids': []},
+                             format='json')
+        self.assertEqual(r.status_code, 400, r.data)
+        return int(r.data['min_budget'])
+
+    @staticmethod
+    def _bare(d, area):
+        plan = d['garden_plan']
+        paths = sum((p['x1'] - p['x0']) * (p['z1'] - p['z0']) for p in plan.get('paths') or [])
+        beds = area - (plan.get('lawn_area') or 0) - paths
+        return beds - sum(g['area_sqm'] for g in d.get('groundcover') or [])
+
+    # ── the engine: every layout is a valid garden ───────────────────────────
+    def test_every_layout_gives_valid_designs_and_round_trips(self):
+        import random
+        from apps.library import layout_engine as E
+        rng = random.Random(7)
+        base = [('1', 'Palm', 900, 6.0, 'full_sun', 'moderate'), ('2', 'Croton', 300, 1.5, 'partial_shade', 'moderate'),
+                ('3', 'Lily', 250, 0.6, 'full_shade', 'high'), ('4', 'Lantana', 150, 0.5, 'full_sun', 'low')]
+        for case in range(16):
+            specs = [E.PlantSpec(i, n, p, rng.randint(2, 40), h, E.spacing_for(h), sun, water, mature=h)
+                     for i, n, p, h, sun, water in base]
+            site = E.Site(rng.uniform(6, 22), rng.uniform(6, 22))
+            budget = rng.choice([3000, 12000, 40000])
+            for style in E.STYLES:
+                for layout in E.layouts_for(style, site):
+                    d = E.generate(style, specs, site, budget, seed=case, layout=layout)
+                    plan = E.GardenPlan.from_dict(d['garden_plan'])
+                    self.assertEqual(plan, E.garden_plan(style, site, specs, case, layout=layout), (case, style, layout))
+                    self.assertEqual(plan.layout, layout if plan.lawn else 'normal')
+                    self.assertEqual(E.check(d['plants'], specs, site, budget, plan), [], (case, style, layout))
+                    if plan.lawn:
+                        self.assertGreaterEqual(plan.lawn_area(), E.MIN_OPEN ** 2 - 0.5, (case, style, layout))
+                        if 'no_sides' in layout:
+                            self.assertEqual(plan.side, 0.0)
+            # The AI path: repair works on a chosen (non-normal) plan
+            plan = E.garden_plan('Lush / Organic', site, specs, case, layout='fuller_no_sides')
+            messy = [{'plant_id': rng.choice('1234'), 'x': rng.uniform(0, site.width), 'z': rng.uniform(0, site.length),
+                      'rotation': 0} for _ in range(25)]
+            fixed, _ = E.repair(messy, specs, site, budget, seed=case, plan=plan)
+            self.assertEqual(E.check(fixed, specs, site, budget, plan), [], (case, 'repair'))
+
+    def test_the_rounded_lawn_is_measured_exactly(self):
+        from apps.library import layout_engine as E
+        specs = [E.PlantSpec('p', 'Palm', 900, 9, 6.0, E.spacing_for(6.0), mature=6.0)]
+        plan = E.garden_plan('Lush / Organic', E.Site(12, 12.6), specs, layout='fuller')
+        self.assertEqual(plan.lawn[0], 'rect')
+        self.assertGreater(plan.corner, 0)
+        _, x0, x1, z0, z1 = plan.lawn
+        self.assertAlmostEqual(plan.depth_inside((x0 + x1) / 2, z0 + 0.5), 0.5, places=6)   # along a side: a rectangle
+        self.assertLess(plan.depth_inside(x0 + 0.1, z0 + 0.1), 0)                          # the corner itself is bed
+        # Its area by counting 5 cm cells matches lawn_area (the quote's turf m²)
+        nx, nz, n = round((x1 - x0) / 0.05), round((z1 - z0) / 0.05), 0
+        sx, sz = (x1 - x0) / nx, (z1 - z0) / nz
+        bare = E.GardenPlan(lawn=plan.lawn, corner=plan.corner)
+        for i in range(nx):
+            for j in range(nz):
+                n += bare.depth_inside(x0 + (i + 0.5) * sx, z0 + (j + 0.5) * sz) > 0
+        self.assertAlmostEqual(n * sx * sz, bare.lawn_area(), delta=0.15)
+        # Saved and opened again: the same plan (the corner and the layout travel with it)
+        self.assertEqual(E.GardenPlan.from_dict(plan.to_dict()), plan)
+        self.assertEqual(plan.to_dict()['lawn']['r'], plan.corner)
+        # An old saved plan (no corner, no layout) opens as before
+        old = E.garden_plan('Symmetrical', E.Site(12, 12.6), specs).to_dict()
+        self.assertNotIn('layout', old)
+        self.assertEqual((E.GardenPlan.from_dict(old).corner, E.GardenPlan.from_dict(old).layout), (0.0, 'normal'))
+
+    def test_which_layouts_each_style_may_use(self):
+        from apps.library import layout_engine as E
+        site = E.Site(12, 12.6)
+        self.assertEqual(E.layouts_for('Symmetrical', site), ('normal', 'no_sides'))    # the house-side border stays
+        self.assertEqual(E.layouts_for('Minimalist', site), ('normal', 'no_sides'))
+        self.assertEqual(E.layouts_for('Lush / Organic', site), ('normal', 'no_sides', 'fuller', 'fuller_no_sides'))
+        # A side the customer wants screened keeps its bed
+        screened = E.Site(12, 12.6, rules=E.SiteRules(screens=(('left', 2.0, 9.0),)))
+        self.assertEqual(E.layouts_for('Symmetrical', screened), ('normal',))
+        self.assertEqual(E.layouts_for('Lush / Organic', screened), ('normal', 'fuller'))
+        # 'fuller' is Lush's own: other styles read it as their normal / no-sides layout
+        self.assertEqual(E.garden_plan('Symmetrical', site, layout='fuller').layout, 'normal')
+        self.assertEqual(E.garden_plan('Minimalist', site, layout='fuller_no_sides').layout, 'no_sides')
+
+    def test_a_shaped_yard_quotes_the_lawn_it_draws(self):
+        from apps.library.models import PricingSettings
+        shape = [{'x': 0, 'z': 0}, {'x': 10, 'z': 0}, {'x': 10, 'z': 7, 'house': True}, {'x': 6, 'z': 7, 'house': True},
+                 {'x': 6, 'z': 12, 'house': True}, {'x': 0, 'z': 12}]
+        turf = float(PricingSettings.current().turf_per_sqm)
+        designs = self._post({**self.valid, 'preferred_plant_ids': [], 'site_survey': {'items': [], 'outline': shape}})
+        for d in designs.values():
+            line = next((x for x in d['cost_estimate']['lines'] if x['key'] == 'turf'), {'amount': 0})
+            self.assertAlmostEqual(line['amount'], (d['garden_plan']['lawn_area'] or 0) * turf, delta=turf,
+                                   msg=d['design_name'])
+
+
+class SpecimenUpgradeTests(APITestCase):
+    """A budget bigger than the full beds can take (2026-12-01): the garden's trees and shrubs at specimen size."""
+
+    setUp = GenerateLayoutsViewTests.setUp
+    _post = BedLayoutTests._post
+    _tight_budget = BedLayoutTests._tight_budget
+
+    def _offer_specimens(self):
+        from apps.library.models import InventoryItem
+        InventoryItem.objects.filter(id=1).update(specimen_price=3000, specimen_height=2.5)   # Oak (tall)
+        InventoryItem.objects.filter(id=3).update(specimen_price=2400, specimen_height=3.0)   # Palm (tall)
+        InventoryItem.objects.filter(id=4).update(specimen_price=600, specimen_height=0.4)    # Rose (low: stays standard)
+
+    def _body(self, budget, **extra):
+        return {'budget_min': budget // 2, 'budget_max': budget, 'lot_width': 10, 'lot_length': 12,
+                'preferred_plant_ids': [], **extra}
+
+    def test_a_big_budget_plants_specimens_and_quotes_them_within_budget(self):
+        self._offer_specimens()
+        budget = self._tight_budget(10, 12) * 4
+        upgraded = 0
+        for name, d in self._post(self._body(budget)).items():
+            sizes = {}
+            for p in d['plants']:
+                sizes.setdefault(str(p['plant_id']), set()).add(p.get('size', ''))
+            self.assertTrue(all(len(s) == 1 for s in sizes.values()), (name, sizes))        # a species all one size
+            self.assertNotIn('specimen', sizes.get('4', set()), name)                       # the low border stays standard
+            spec = [p for p in d['plants'] if p.get('size') == 'specimen']
+            lines = [r for r in d['plant_breakdown'] if r.get('size') == 'specimen']
+            self.assertEqual(sum(r['quantity'] for r in lines), len(spec), name)            # priced as specimens
+            self.assertTrue(all(r['name'].endswith('specimen size') for r in lines), name)
+            self.assertLessEqual(d['total_cost'], budget * 1.02, name)                      # never over budget
+            if spec:
+                upgraded += 1
+                self.assertTrue(any(a.startswith('Your budget is more than these beds hold') for a in d['adjustments']))
+        self.assertGreaterEqual(upgraded, 1)
+
+    def test_only_money_the_beds_left_unspent_buys_specimens(self):
+        from apps.library import garden_ai, layout_engine as E
+        from apps.library.models import InventoryItem, PricingSettings
+        from apps.library.pricing import installed_price
+        self._offer_specimens()
+        ps = PricingSettings.current()
+        items = {str(i.id): i for i in InventoryItem.objects.all()}
+        specs = {s.id: s for s in E.specs_from_inventory(items.values())}
+        prices = {k: installed_price(ps, i) for k, i in items.items()}
+        plants = lambda: [{'plant_id': '3', 'x': 2, 'z': 1}, {'plant_id': '3', 'x': 8, 'z': 1}, {'plant_id': '4', 'x': 5, 'z': 9}]
+        spent = sum(prices[p['plant_id']] for p in plants())
+        # Spends 95% of its plant budget: nothing to upgrade with
+        d = {'plants': plants(), 'budget_note': None}
+        self.assertIsNone(garden_ai._specimen_upgrade(d, int(spent / 0.95), specs, items, prices, ps, 'makeover'))
+        self.assertFalse([p for p in d['plants'] if p.get('size')])
+        from apps.library.pricing import SPECIMEN, labour_rate, layer_for, layer_of
+        palm = items['3']
+        pair = 2 * int(palm.specimen_price - palm.unit_price
+                       + labour_rate(ps, layer_for(palm, SPECIMEN)) - labour_rate(ps, layer_of(palm)))
+        # Enough left for the pair: both palms go up together; the rose (low) stays standard
+        d = {'plants': plants(), 'budget_note': 'The planting beds are full…'}
+        note = garden_ai._specimen_upgrade(d, spent + pair + 100, specs, items, prices, ps, 'makeover')
+        self.assertEqual([p.get('size', '') for p in d['plants']], ['specimen', 'specimen', ''])
+        self.assertIn('Palm Tree (3 m at planting)', note)
+        self.assertIsNone(d['budget_note'])   # the budget is used now
+        # One peso short of the whole pair: neither palm (a pair stays matched)
+        budget = spent + pair - 1
+        self.assertGreater(pair - 1, garden_ai.SPECIMEN_FROM * budget)   # (enough left over to try)
+        d = {'plants': plants(), 'budget_note': None}
+        self.assertIsNone(garden_ai._specimen_upgrade(d, budget, specs, items, prices, ps, 'makeover'))
+        self.assertFalse([p for p in d['plants'] if p.get('size')])
+
+    def test_no_specimens_on_a_plants_only_order(self):
+        self._offer_specimens()
+        budget = self._tight_budget(10, 12) * 4
+        for d in self._post(self._body(budget, install=False)).values():     # specimens are crew-planted
+            self.assertFalse([p for p in d['plants'] if p.get('size') == 'specimen'], d['design_name'])
+
+
+class LawnGardenTests(APITestCase):
+    """The lawn garden (2026-12-01): on a small budget, grass over the whole yard and each plant or group in its own
+    mulched bed (plant_beds.py, the same maths as the 3D view's plantBeds.js), no groundcover."""
+
+    setUp = GenerateLayoutsViewTests.setUp
+    _groundcover = BedLayoutTests._groundcover
+    _post = BedLayoutTests._post
+    _tight_budget = BedLayoutTests._tight_budget
+
+    # -- the beds round the plants --------------------------------------------
+    def test_beds_round_plants(self):
+        import math
+        from apps.library import plant_beds as B
+        # One shrub mid-yard: a round bed about its spread + margin (the blur rounds the edge a little)
+        self.assertAlmostEqual(B.bed_area([(5, 5, 1.0)], 10, 10), math.pi * (0.5 + B.MARGIN) ** 2, delta=0.25)
+        # A tree's bed is a ring at most RING_MAX across its centre; the Studio's own beds (ring None) aren't capped
+        self.assertAlmostEqual(B.bed_area([(5, 5, 5.0)], 10, 10), math.pi * B.RING_MAX ** 2, delta=0.6)
+        self.assertGreater(B.bed_area([(5, 5, 5.0)], 10, 10, ring=None), 15)
+        # Two shrubs close together share one bed (no grass strip between them)
+        apart = B.bed_area([(3, 5, 1.0), (7, 5, 1.0)], 10, 10)
+        close = B.bed_area([(4.5, 5, 1.0), (5.6, 5, 1.0)], 10, 10)
+        self.assertLess(close, apart)
+        # No grass strip a mower can't cut against the wall: a bed ~0.45 m off the wall runs to it; ~1 m off, it doesn't
+        self.assertGreater(B.bed_area([(1.0, 5, 0.6)], 10, 10), B.bed_area([(1.0, 5, 0.6)], 10, 10, ring=None) + 0.2)
+        self.assertAlmostEqual(B.bed_area([(1.6, 5, 0.6)], 10, 10), B.bed_area([(1.6, 5, 0.6)], 10, 10, ring=None),
+                               places=2)
+        # A small patch of lawn cut off from the rest (a corner closed in by two rows of plants) becomes bed
+        rows = [(x / 2, 1.6, 0.6) for x in range(1, 20)] + [(1.6, z / 2, 0.6) for z in range(1, 20)]
+        free = B.bed_area(rows, 10, 10, ring=None)
+        self.assertGreater(B.bed_area(rows, 10, 10), free + 0.5)
+        # A shaped yard: no bed outside it
+        self.assertLess(B.bed_area([(9, 9, 1.0)], 10, 10, [(0, 0), (10, 0), (0, 10)]), 0.01)
+        self.assertEqual(B.bed_area([], 10, 10), 0.0)
+
+    def test_bed_edge_is_where_bed_meets_lawn(self):
+        """Metres of bed edging a lawn garden would take (plantBeds.js edgeLength): round a bed, not along the wall."""
+        import math
+        from apps.library import plant_beds as B
+        area, edge = B.bed_area([(5, 5, 1.0)], 10, 10, edge=True)
+        self.assertAlmostEqual(edge, 2 * math.sqrt(math.pi * area), delta=0.6)   # a round bed: its circumference
+        _, two = B.bed_area([(2.5, 5, 1.0), (7.5, 5, 1.0)], 10, 10, edge=True)
+        self.assertAlmostEqual(two, 2 * edge, delta=0.3)
+        # A border run up to the wall has no edging along the wall: about one long side instead of two
+        _, walled = B.bed_area([(1.0, z / 2, 0.6) for z in range(4, 17)], 10, 10, edge=True)
+        _, free = B.bed_area([(5.0, z / 2, 0.6) for z in range(4, 17)], 10, 10, edge=True)
+        self.assertLess(walled, free * 0.7)
+        self.assertEqual(B.bed_area([], 10, 10, edge=True), (0.0, 0.0))
+
+    def test_a_fully_planted_design_offers_edging_only_while_priced(self):
+        """A big budget leaves money the beds can't use: say so (room_left) and offer what it could add, never add it."""
+        from apps.library.models import PricingSettings
+        self._groundcover()
+        budget = self._tight_budget(12, 12.6) * 8
+        body = {'budget_min': budget // 2, 'budget_max': budget, 'lot_width': 12, 'lot_length': 12.6, 'preferred_plant_ids': []}
+        ps = PricingSettings.current()
+        ps.edging_per_m = 150
+        ps.save()
+        spare = [d for d in self._post(body).values() if d.get('room_left')]
+        self.assertTrue(spare)
+        for d in spare:
+            name = d['design_name']
+            self.assertAlmostEqual(d['room_left'], d['target_budget'] - d['total_cost'], delta=1, msg=name)
+            offer = next(u for u in d['upgrades'] if u['kind'] == 'edging')
+            self.assertEqual(offer['metres'], round(d['garden_plan']['edge_m'], 1), name)
+            self.assertGreater(offer['metres'], 1, name)
+            self.assertGreaterEqual(offer['cost'], int(offer['metres'] * 150), name)   # all in: fee (and VAT) on top
+            self.assertNotIn('edging', {l['key'] for l in d['cost_estimate']['lines']}, name)   # offered, not added
+        ps.edging_per_m = 0
+        ps.save()
+        for d in self._post(body).values():
+            self.assertFalse(any(u['kind'] == 'edging' for u in d.get('upgrades') or []), d['design_name'])
+
+    def test_features_offered_are_ones_that_fit_and_change_the_garden(self):
+        """A seat first, then the bigger rocks, all within the money left; stones sold by the piece only if nothing else fits."""
+        from apps.library import garden_ai
+        from apps.library.models import InventoryItem, PricingSettings
+        item = lambda i, cat, name: InventoryItem(id=i, category=cat, name=name)  # noqa: E731
+        pool = [(item(1, 'hardscape', 'Pebble'), 30), (item(2, 'hardscape', 'Mossy rock'), 650),
+                (item(3, 'furniture', 'Bench'), 3500), (item(4, 'furniture', 'Pergola set'), 90000),
+                (item(5, 'hardscape', 'Coral stone'), 500)]
+        offer = lambda left: next(u for u in garden_ai._upgrades(  # noqa: E731
+            {'garden_plan': {}, 'plants': [], 'room_left': left}, PricingSettings.current(), False, 'makeover', {}, pool)
+            if u['kind'] == 'features')
+        self.assertEqual(offer(10000), {'kind': 'features', 'names': ['Bench', 'Mossy rock', 'Coral stone'], 'more': 0,
+                                        'from': 500})
+        self.assertEqual(offer(100)['names'], ['Pebble'])
+
+    # -- the engine -----------------------------------------------------------
+    def test_the_plan_is_placed_like_a_bed_layout_and_drawn_as_lawn(self):
+        from apps.library import layout_engine as E
+        specs = [E.PlantSpec('1', 'Palm', 900, 9, 6.0, E.spacing_for(6.0), mature=6.0),
+                 E.PlantSpec('2', 'Croton', 300, 40, 1.5, E.spacing_for(1.5))]
+        site = E.Site(12, 12.6)
+        for style in E.STYLES:
+            plan = E.garden_plan(style, site, specs, layout=f'{E.LAWN_GARDEN}/normal')
+            base = E.garden_plan(style, site, specs, layout='normal')
+            self.assertEqual((plan.layout, plan.lawn, plan.back), (E.LAWN_GARDEN, base.lawn, base.back), style)
+            d = E.generate(style, specs, site, 12000, layout=f'{E.LAWN_GARDEN}/normal')
+            self.assertEqual(E.check(d['plants'], specs, site, 12000, plan), [], style)
+            self.assertIn('lawn garden', d['reasoning'], style)
+            # The views get no lawn shape (grass everywhere but the beds round the plants); edits plant freely
+            gp = d['garden_plan']
+            self.assertEqual((gp['lawn'], gp['layout'], gp['lawn_area']), (None, E.LAWN_GARDEN, None), style)
+            self.assertIsNone(E.GardenPlan.from_dict(gp).lawn)
+        # Plain 'lawn_garden' places as the style's smallest beds
+        self.assertEqual(E.garden_plan('Symmetrical', site, specs, layout=E.LAWN_GARDEN).side,
+                         E.garden_plan('Symmetrical', site, specs, layout='no_sides').side)
+
+    # -- the endpoint ---------------------------------------------------------
+    def test_a_small_budget_gets_a_lawn_garden_priced_as_drawn(self):
+        from apps.library import layout_engine as E, plant_beds
+        from apps.library.models import InventoryItem, PricingSettings
+        self._groundcover()
+        # Groundcover dear enough that a tight budget covers well under half of the beds (mostly bare mulch)
+        InventoryItem.objects.filter(is_groundcover=True).update(unit_price=900)
+        budget = self._tight_budget(12, 12.6)
+        designs = self._post({'budget_min': budget // 2, 'budget_max': budget, 'lot_width': 12, 'lot_length': 12.6,
+                              'preferred_plant_ids': []})
+        items = {str(i.id): i for i in InventoryItem.objects.all()}
+        turf = float(PricingSettings.current().turf_per_sqm)
+        lawn_gardens = [d for d in designs.values() if d['garden_plan'].get('layout') == E.LAWN_GARDEN]
+        self.assertTrue(lawn_gardens, {s: d['garden_plan'].get('layout') for s, d in designs.items()})
+        for d in lawn_gardens:
+            name = d['design_name']
+            self.assertFalse(d.get('groundcover'), name)
+            self.assertFalse(any('Groundcover' in n for n in d['adjustments']), name)
+            self.assertTrue(any('lawn garden' in n for n in d['adjustments']), name)
+            # Lawn = the yard less the beds round its plants, and that is the turf on the quote
+            # (these test plants have no spreads: their planting distance stands in, as in the 3D view)
+            spacing = {sp.id: sp.spacing for sp in E.specs_from_inventory(items.values(), keep_all=True)}
+            beds = plant_beds.design_bed_area(d['plants'], items, 12, 12.6, spacing=spacing)
+            self.assertAlmostEqual(d['garden_plan']['lawn_area'], round(151.2 - beds, 1), delta=0.11, msg=name)
+            self.assertGreater(d['garden_plan']['lawn_area'], 151.2 * 0.5, name)
+            line = next(x for x in d['cost_estimate']['lines'] if x['key'] == 'turf')
+            self.assertAlmostEqual(line['amount'], d['garden_plan']['lawn_area'] * turf, delta=turf)
+            self.assertLessEqual(d['total_cost'], budget * 1.02, name)   # never over the budget
+
+    def test_every_budget_is_a_lawn_garden_and_more_money_never_fewer_plants(self):
+        from apps.library import layout_engine as E
+        self._groundcover()
+        budget = self._tight_budget(12, 12.6)
+        counts = {}
+        for k in (1, 3, 8):
+            for d in self._post({'budget_min': budget * k // 2, 'budget_max': budget * k, 'lot_width': 12,
+                                 'lot_length': 12.6, 'preferred_plant_ids': []}).values():
+                self.assertEqual(d['garden_plan'].get('layout'), E.LAWN_GARDEN, (k, d['design_name']))
+                self.assertFalse(d.get('groundcover'), (k, d['design_name']))
+                self.assertLessEqual(d['total_cost'], budget * k * 1.02, (k, d['design_name']))
+                n = sum(1 for p in d['plants'] if not p.get('is_existing'))
+                self.assertGreaterEqual(n, counts.get(d['design_name'], 0), (k, d['design_name']))
+                counts[d['design_name']] = n

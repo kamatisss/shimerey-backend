@@ -72,6 +72,8 @@ SIMPLE_JWT = {
     'ROTATE_REFRESH_TOKENS': False,
     'BLACKLIST_AFTER_ROTATION': False,
     'AUTH_HEADER_TYPES': ('Bearer',),
+    # User.last_login is set at each sign-in (the owner's account panel shows "Last sign-in")
+    'UPDATE_LAST_LOGIN': True,
 }
 
 MIDDLEWARE = [

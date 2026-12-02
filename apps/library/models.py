@@ -284,6 +284,10 @@ class ServiceBooking(models.Model):
     crew_on_way_at = models.DateTimeField(null=True, blank=True)
     # When the crew arrived at the pin (crew_location.arrived — checked against the site pin)
     crew_arrived_at = models.DateTimeField(null=True, blank=True)
+    # Why and when it was cancelled: the office must give a reason (update_status), and the customer sees it in
+    # their notification and in My bookings. A customer's own cancel says so.
+    cancel_reason = models.CharField(max_length=300, blank=True, default='')
+    cancelled_at = models.DateTimeField(null=True, blank=True)
 
     # Multi-crew assignment for capacity planning and RBAC data filtering
     assigned_crew = models.ManyToManyField(
@@ -901,6 +905,9 @@ class PricingSettings(models.Model):
                                        help_text='New lawn: grass sod supplied and laid (the open lawn of a design)')
     compost_per_plant = models.DecimalField(max_digits=10, decimal_places=2, default=40,
                                             help_text='Planting into an existing garden: compost & soil for each planting hole')
+    edging_per_m = models.DecimalField(max_digits=10, decimal_places=2, default=0,
+                                       help_text='Bed edging supplied and laid round the beds of a lawn garden, per metre '
+                                                 '(an upgrade the customer may add). 0 = not offered')
     # Per project
     mobilization_fee = models.DecimalField(max_digits=10, decimal_places=2, default=1500,
                                            help_text='Crew transport & delivery within the service area')

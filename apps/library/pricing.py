@@ -28,7 +28,7 @@ from .models import InventoryItem, PricingSettings
 
 RATE_FIELDS = [
     'planting_tall', 'planting_mid', 'planting_low', 'install_other', 'site_prep_per_sqm', 'materials_per_sqm',
-    'turf_per_sqm', 'compost_per_plant', 'mobilization_fee', 'design_fee_percent', 'minimum_project',
+    'turf_per_sqm', 'compost_per_plant', 'edging_per_m', 'mobilization_fee', 'design_fee_percent', 'minimum_project',
     'estimate_range_percent', 'vat_percent', 'shipping_fee', 'cod_max_amount',
 ]
 MAKEOVER, EXISTING = 'makeover', 'existing'
@@ -177,12 +177,13 @@ def _ordered(lines):
     return sorted(lines, key=lambda l: CATEGORY_ORDER.get(l.get('category'), 3))
 
 
-def project_estimate(counts, items_by_id, area_sqm, ps=None, lawn_sqm=0, new_lawn=True, scope=MAKEOVER):
+def project_estimate(counts, items_by_id, area_sqm, ps=None, lawn_sqm=0, new_lawn=True, scope=MAKEOVER, edging_m=0):
     """
     counts: {item_id(str): quantity}; items_by_id: {str(id): InventoryItem}.
     lawn_sqm: the design's open lawn (turf instead of soil & mulch); new_lawn False = keep the existing grass.
     scope: 'makeover' (the full garden: site prep, bed soil, turf) or 'existing' (planting into an existing
     garden: compost per planting hole, no ground work).
+    edging_m: metres of bed edging the customer added (a lawn garden's upgrade; priced only while the office offers it).
     Returns lines, totals and the rates used (a snapshot for saving with a design).
     """
     ps = ps or PricingSettings.current()
@@ -226,6 +227,10 @@ def project_estimate(counts, items_by_id, area_sqm, ps=None, lawn_sqm=0, new_law
     if turf and scope != EXISTING:
         lines.append({'key': 'turf', 'label': f'New lawn: grass laid ({round(turf, 1):g} m²)',
                       'amount': _peso(ps.turf_per_sqm * d(turf))})
+    edging = round(max(0.0, float(edging_m or 0)), 1)
+    if edging and ps.edging_per_m > 0:
+        lines.append({'key': 'edging', 'label': f'Bed edging round the beds ({edging:g} m)',
+                      'amount': _peso(ps.edging_per_m * d(edging))})
     lines.append({'key': 'mobilization', 'label': 'Crew mobilisation & delivery', 'amount': _peso(ps.mobilization_fee)})
     subtotal = sum(Decimal(l['amount']) for l in lines)
     fee = subtotal * ps.design_fee_percent / 100
@@ -382,8 +387,9 @@ CAPACITY_CACHE_S = 600
 
 def yard_capacity(width, length, installed=True, scope=MAKEOVER, new_lawn=True, ps=None):
     """
-    What this yard's planting beds can hold at healthy spacing, and what that costs: the layout engine
-    plants each style with no budget limit and keeps the fullest (the open lawn stays open). A budget above this can't
+    What this yard can hold at healthy spacing, and what that costs: the layout engine plants each style as a lawn
+    garden (garden_ai 3b) with no budget limit, its beds within LAWN_GARDEN_MAX_BEDS of the yard, and keeps the
+    fullest. A budget above this can't
     be spent on plants — the designs stop when the beds are full. Returns
     {plants, plant_cost, total} (total: all-in when installed, plants + delivery when not), or None.
     """
@@ -405,20 +411,31 @@ def yard_capacity(width, length, installed=True, scope=MAKEOVER, new_lawn=True, 
     if installed:
         from dataclasses import replace
         specs = [replace(s, price=installed_price(ps, by_id[s.id], scope)) for s in specs]
+    from . import plant_beds
     site = engine.Site(width, length)
-    # The fullest of the three styles (the most the yard's beds can take in pesos)
+    spacing = {s.id: s.spacing for s in specs}
+    # The fullest of the three styles' lawn gardens (the most the yard takes in pesos, the lawn kept the main thing)
     best = None
     for style in engine.STYLES:
-        design = engine.generate(style, specs, site, 10_000_000)
-        counts = {}
-        for p in design['plants']:
-            counts[p['plant_id']] = counts.get(p['plant_id'], 0) + 1
-        cost = sum(float(by_id[pid].unit_price) * n for pid, n in counts.items())
-        if best is None or cost > best[2]:
-            best = (style, counts, cost)
-    style, counts, plant_cost = best
+        tried = []
+        for layout in engine.layouts_for(style, site):
+            design = engine.generate(style, specs, site, 10_000_000, layout=f'{engine.LAWN_GARDEN}/{layout}')
+            counts = {}
+            for p in design['plants']:
+                counts[p['plant_id']] = counts.get(p['plant_id'], 0) + 1
+            cost = sum(float(by_id[pid].unit_price) * n for pid, n in counts.items())
+            lawn_garden = design['garden_plan'].get('layout') == engine.LAWN_GARDEN
+            beds = plant_beds.design_bed_area(design['plants'], by_id, width, length, spacing=spacing) if lawn_garden else None
+            tried.append((beds, counts, cost))
+        fits = ([t for t in tried if t[0] is None or t[0] <= engine.LAWN_GARDEN_MAX_BEDS * width * length]
+                or [min(tried, key=lambda t: t[0])])
+        beds, counts, cost = max(fits, key=lambda t: t[2])
+        if best is None or cost > best[3]:
+            best = (style, beds, counts, cost)
+    style, beds, counts, plant_cost = best
     if installed:
-        lawn = engine.garden_plan(style, site, specs).lawn_area()
+        # (a lawn garden: the yard less its beds; a small courtyard planted freely has none)
+        lawn = max(0.0, width * length - beds) if beds is not None else 0.0
         est = project_estimate(counts, by_id, width * length, ps, lawn, new_lawn, scope)
         total = est['total']
     else:
@@ -539,6 +556,13 @@ def pricing_estimate(request):
     except (TypeError, ValueError):
         return Response({'error': 'lawn_sqm must be a number between 0 and area_sqm.'}, status=status.HTTP_400_BAD_REQUEST)
     new_lawn = str(request.data.get('new_lawn', 'true')).strip().lower() not in ('false', '0', 'no')
+    # Bed edging the customer added to a lawn garden (metres round its beds)
+    try:
+        edging = float(request.data.get('edging_m') or 0)
+        if not 0 <= edging <= 5000:
+            raise ValueError
+    except (TypeError, ValueError):
+        return Response({'error': 'edging_m must be a number of metres between 0 and 5000.'}, status=status.HTTP_400_BAD_REQUEST)
     # Priced the way the AI Designer priced the design, so an edited design keeps the same terms:
     # install false = plants only (catalog + delivery); scope = makeover | existing garden
     installed = str(request.data.get('install', 'true')).strip().lower() not in ('false', '0', 'no')
@@ -548,7 +572,7 @@ def pricing_estimate(request):
     items = {str(i.id): i for i in InventoryItem.objects.filter(id__in={split_key(k)[0] for k in counts})}
     if not installed:
         return Response(plants_only_estimate(counts, items))
-    return Response(project_estimate(counts, items, area, lawn_sqm=lawn, new_lawn=new_lawn, scope=scope))
+    return Response(project_estimate(counts, items, area, lawn_sqm=lawn, new_lawn=new_lawn, scope=scope, edging_m=edging))
 
 
 @api_view(['GET'])
