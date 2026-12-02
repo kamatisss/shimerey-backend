@@ -155,7 +155,7 @@ from .serializers import (
     UserSerializer,
     RegisterSerializer,
     CustomTokenObtainPairSerializer,
-    BlackoutDateSerializer,
+    BlackoutDateSerializer, PublicBlackoutDateSerializer,
     ServiceBookingSerializer,
     OrderSerializer,
     ManageUserSerializer,
@@ -526,6 +526,12 @@ class BlackoutDateViewSet(viewsets.ModelViewSet):
         else:
             self.permission_classes = [IsOfficeAdmin]
         return super().get_permissions()
+
+    def get_serializer_class(self):
+        # The office's reason ("crew short", "owner away") is internal: customers' date pickers get dates only.
+        if IsOfficeAdmin().has_permission(self.request, self):
+            return BlackoutDateSerializer
+        return PublicBlackoutDateSerializer
 
 
 class ServiceBookingViewSet(viewsets.ModelViewSet):

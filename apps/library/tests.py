@@ -8536,3 +8536,41 @@ class LawnGardenTests(APITestCase):
                 n = sum(1 for p in d['plants'] if not p.get('is_existing'))
                 self.assertGreaterEqual(n, counts.get(d['design_name'], 0), (k, d['design_name']))
                 counts[d['design_name']] = n
+
+
+class BlackoutReasonTests(APITestCase):
+    """The office can give a closed day a reason; only office and owner ever see it."""
+
+    def setUp(self):
+        from apps.library.models import BlackoutDate, StaffProfile
+        self.office = User.objects.create_user(username='office', password='pw', is_staff=True)
+        StaffProfile.objects.create(user=self.office, role='OFFICE_ADMIN')
+        self.crew = User.objects.create_user(username='crew', password='pw', is_staff=True)
+        StaffProfile.objects.create(user=self.crew, role='FIELD_CREW')
+        self.customer = User.objects.create_user(username='cust', password='pw')
+        self.owner = User.objects.create_superuser(username='owner', password='pw', email='o@example.com')
+        self.day = BlackoutDate.objects.create(date='2030-01-02', reason='Owner away')
+        self.url = '/api/blackout-dates/'
+
+    def _as(self, user):
+        self.client.credentials(**({'HTTP_AUTHORIZATION': f'Bearer {RefreshToken.for_user(user).access_token}'} if user else {}))
+
+    def test_reason_is_office_only(self):
+        for who in (None, self.customer, self.crew):
+            self._as(who)
+            rows = self.client.get(self.url).data
+            self.assertEqual(rows, [{'id': self.day.id, 'date': '2030-01-02'}], who)
+        for who in (self.office, self.owner):
+            self._as(who)
+            self.assertEqual(self.client.get(self.url).data[0]['reason'], 'Owner away')
+
+    def test_office_sets_and_edits_a_reason(self):
+        self._as(self.office)
+        r = self.client.post(self.url, {'date': '2030-01-03', 'reason': '  Town   fiesta  '}, format='json')
+        self.assertEqual(r.status_code, 201, r.data)
+        self.assertEqual(r.data['reason'], 'Town fiesta')
+        r = self.client.patch(f'{self.url}{r.data["id"]}/', {'reason': 'Heavy rain'}, format='json')
+        self.assertEqual(r.data['reason'], 'Heavy rain')
+        self.assertEqual(self.client.post(self.url, {'date': '2030-01-04', 'reason': 'x' * 256}, format='json').status_code, 400)
+        self._as(self.crew)
+        self.assertEqual(self.client.patch(f'{self.url}{self.day.id}/', {'reason': 'y'}, format='json').status_code, 403)

@@ -386,6 +386,16 @@ class BlackoutDateSerializer(serializers.ModelSerializer):
         model = BlackoutDate
         fields = '__all__'
 
+    def validate_reason(self, value):
+        return ' '.join((value or '').split())
+
+
+class PublicBlackoutDateSerializer(serializers.ModelSerializer):
+    """What customers (and anyone not office) see: the closed day only, never the office's reason."""
+    class Meta:
+        model = BlackoutDate
+        fields = ('id', 'date')
+
 
 class ProjectMilestoneSerializer(serializers.ModelSerializer):
     phase_display = serializers.CharField(source='get_phase_display', read_only=True)
