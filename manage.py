@@ -6,7 +6,9 @@ import sys
 
 def main():
     """Run administrative tasks."""
-    os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings.dev')
+    # `manage.py test` uses the test settings (fast password hasher, a full-length signing key)
+    os.environ.setdefault('DJANGO_SETTINGS_MODULE',
+                          'config.settings.test' if sys.argv[1:2] == ['test'] else 'config.settings.dev')
 
     # Load .env file if present (python-dotenv)
     try:

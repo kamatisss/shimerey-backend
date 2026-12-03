@@ -16,11 +16,14 @@ work queues stay the to-do list; this is the tap on the shoulder.
     job_review         crew submitted a job for sign-off
     job_problem        crew reported a problem on a job (customer not home, rain, missing materials…)
     delivery_problem   crew reported a delivery problem
+    crew_time_off      a crew member marked days they can't work (alert when it starts within 2 days or hits jobs)
+    job_declined       a crew member declined an assigned job (alert when the visit is today or tomorrow)
     stock_low          a sale, damage or stock count took an item down to its low-stock level      (grouped)
     stock_out          …or out of stock (customers can't order it, the AI Designer leaves it out)  (grouped)
   Field crew (in-app, by email and as a phone push, since they are out in the field)
     job_assigned, job_unassigned, job_rescheduled, job_sent_back, job_cancelled
     delivery_assigned, delivery_unassigned, cash_received (in-app only: the office counted their COD cash)
+    time_off_set (the office marked them unavailable), time_off_cancelled (the office cancelled their days off)
   Customer — in-app, and by email for the moments a shopper or client expects one
     Orders (email to the address on the order, so guest checkouts hear too; the link is the receipt page):
       order_placed (COD), order_paid (online), order_packed (in-app only), order_on_the_way,
@@ -81,6 +84,7 @@ def crew_job_link(booking):
     """The job's own page in the crew app (stages, photos, sign-off)."""
     return f'/staff-dashboard?tab=projects&job={booking.id}'
 CREW_DELIVERIES = '/staff-dashboard?tab=deliveries'
+CREW_ME = '/staff-dashboard?tab=me'
 MY_ORDERS = '/my-orders'
 MY_BOOKINGS = '/my-bookings'
 
@@ -238,11 +242,18 @@ def order_withdrawn(order):
            link=lambda u: _office_link(u, order_office_path(order.id)))
 
 
-def order_late_payment(order):
-    """PayMongo confirmed payment for an order that had expired or been cancelled, so its stock was released."""
-    notify(office_users(), 'order_late_payment',
-           f'Order #{order.id} ({order.customer_name}, ₱{order.total_price:,.2f}) was paid after it had expired or been cancelled, '
-           'so its items were put back in stock. Check the stock before packing it, or refund it in PayMongo.',
+def order_late_payment(order, short=None):
+    """PayMongo confirmed payment for an order that had expired or been cancelled. Its items are held again when
+    they are all still for sale (inventory.hold_again); `short` names those that ran out in the meantime."""
+    head = f'Order #{order.id} ({order.customer_name}, ₱{order.total_price:,.2f}) was paid after it had expired or been cancelled. '
+    if short is None:   # it never held stock (inventory.hold_again)
+        tail = 'Check the stock before packing it, or refund it in PayMongo.'
+    elif short:
+        tail = f'Not enough stock now for: {", ".join(short)}. Restock before packing it, or refund it in PayMongo.'
+    else:
+        tail = 'Its items are held for it again, so it is ready to pack.'
+
+    notify(office_users(), 'order_late_payment', head + tail,
            link=lambda u: _office_link(u, order_office_path(order.id)))
 
 
@@ -351,6 +362,65 @@ def delivery_problem(order, crew_user, reason, note=''):
            f'Delivery problem on order #{order.id} ({order.customer_name}): {reason}'
            + (f' — "{note}"' if note else '') + f' (reported by {_name(crew_user)}).',
            link=lambda u: _office_link(u, order_office_path(order.id)))
+
+
+# ── Crew availability (crew_schedule.py) ─────────────────────────────────────
+STAFF_SCHEDULE = '/staff-dashboard?tab=bookings&view=week'
+
+
+def crew_time_off(entry, declined_jobs=()):
+    """A crew member marked days off themselves. Urgent (push) when it starts soon or took them off jobs."""
+    from .crew_schedule import off_label
+    who = _name(entry.crew)
+    jobs = f' They declined {len(declined_jobs)} job{"s" if len(declined_jobs) > 1 else ""} on those days: '         + ', '.join(f'#{b.id}' for b in declined_jobs) + '. Assign someone else.' if declined_jobs else ''
+    soon = (entry.start - timezone.localdate()).days <= 2
+    notify(office_users(), 'crew_time_off',
+           f'{who} can’t work: {off_label(entry)}' + (f' ({entry.note})' if entry.note else '') + '.' + jobs,
+           link=lambda u: _office_link(u, STAFF_SCHEDULE),
+           alert=f'{who}: {off_label(entry)}' if soon or declined_jobs else None)
+
+
+def time_off_set_by_office(entry, removed_jobs=()):
+    from .crew_schedule import off_label
+    jobs = (' You were taken off ' + ', '.join(f'booking #{b.id}' for b in removed_jobs) + '.') if removed_jobs else ''
+    notify([entry.crew], 'time_off_set', f'The office marked you unavailable: {off_label(entry)}.{jobs}',
+           link=CREW_ME, alert=f'Marked unavailable: {off_label(entry)}')
+
+
+def time_off_cancelled(entry, by):
+    from .crew_schedule import off_label
+    notify([entry.crew], 'time_off_cancelled',
+           f'{_name(by)} cancelled your days off ({off_label(entry)}): {entry.cancel_reason}. '
+           'You may be assigned jobs on those days.',
+           link=CREW_ME, alert=f'Days off cancelled: {off_label(entry)}')
+
+
+def job_declined(decline):
+    """A crew member declined a job. A late decline (visit today or tomorrow) also reaches phones and email."""
+    from .crew_schedule import decline_words
+    booking = decline.booking
+    left = booking.assigned_crew.count()
+    need = ' It has no crew now.' if not left else f' {left} crew member{"s" if left > 1 else ""} still on it.'
+    notify(office_users(), 'job_declined',
+           f'{_name(decline.crew)} declined booking #{booking.id} ({_service(booking)}, {_fmt_date(booking.scheduled_date)}): '
+           f'{decline_words(decline)}.{need}',
+           link=lambda u: _office_link(u, booking_office_path(booking.id)),
+           alert=f'Declined: booking #{booking.id} on {_fmt_date(booking.scheduled_date)}' if decline.late else None)
+
+
+def materials_extra(booking, crew, extra):
+    """The crew took items the design doesn't use (spares, extra soil): the office sees it, nothing is blocked."""
+    notify(office_users(), 'materials_extra',
+           f'{_name(crew)} took items not in the plan for booking #{booking.id}: {", ".join(extra)}.',
+           link=lambda u: _office_link(u, booking_office_path(booking.id)))
+
+
+def materials_unaccounted(booking, crew, lines):
+    """Submitted for sign-off with more out than the design used and nothing returned or lost for it."""
+    notify(office_users(), 'materials_unaccounted',
+           f'Booking #{booking.id} was submitted with materials not accounted for: {", ".join(lines)}. '
+           f'Check with {_name(crew)} before signing off.',
+           link=lambda u: _office_link(u, booking_office_path(booking.id)))
 
 
 # ── Field crew events (also emailed) ────────────────────────────────────────

@@ -14,7 +14,13 @@ An estimate is built from transparent lines:
   + mobilisation
   → subtotal + design & project management fee (%) → minimum project charge → VAT (if registered)
 Shown as a range (± estimate_range_percent): the final price is confirmed after site inspection.
+
+Every installed estimate also carries `work`: the quantities of work (plants by size, m² of prep, beds and turf,
+metres of edging, features) and the crew-hours they take at the rate card's work rates, plus `duration`: about how
+many working days with the crew size its lot suggests (capstone panel revision 4). Bookings re-price those hours with
+today's rates and their real crew (duration.py).
 """
+import math
 from decimal import ROUND_HALF_UP, Decimal
 
 from rest_framework import status
@@ -29,11 +35,18 @@ from .models import InventoryItem, PricingSettings
 RATE_FIELDS = [
     'planting_tall', 'planting_mid', 'planting_low', 'install_other', 'site_prep_per_sqm', 'materials_per_sqm',
     'turf_per_sqm', 'compost_per_plant', 'edging_per_m', 'mobilization_fee', 'design_fee_percent', 'minimum_project',
-    'estimate_range_percent', 'vat_percent', 'shipping_fee', 'cod_max_amount',
+    'estimate_range_percent', 'vat_percent', 'shipping_fee', 'cod_max_amount', 'downpayment_percent',
+] + [
+    # Work rates (crew-hours) for the project length: work_hours() below, duration.py
+    'hours_tall', 'hours_mid', 'hours_low', 'hours_groundcover_per_sqm', 'hours_other', 'hours_prep_per_sqm',
+    'hours_beds_per_sqm', 'hours_turf_per_sqm', 'hours_edging_per_m', 'productive_hours_per_day',
 ]
 MAKEOVER, EXISTING = 'makeover', 'existing'
 SCOPES = (MAKEOVER, EXISTING)
-PERCENT_FIELDS = {'design_fee_percent', 'estimate_range_percent', 'vat_percent'}
+PERCENT_FIELDS = {'design_fee_percent', 'estimate_range_percent', 'vat_percent', 'downpayment_percent'}
+# Work rates are hours, not pesos: (lowest, highest)
+WORK_LIMITS = {f: (Decimal(0), Decimal(24)) for f in RATE_FIELDS if f.startswith('hours_')}
+WORK_LIMITS['productive_hours_per_day'] = (Decimal(1), Decimal(12))
 
 
 def _peso(value):
@@ -177,6 +190,60 @@ def _ordered(lines):
     return sorted(lines, key=lambda l: CATEGORY_ORDER.get(l.get('category'), 3))
 
 
+# ── Work and time ──
+
+WORK_LAYERS = ('tall', 'mid', 'low', 'groundcover', 'stone', 'other')
+DURATION_SPREAD = 1.25   # the long end of a range: weather, soil and site surprises add about a quarter
+
+
+def work_quantities(counts, items_by_id, area_sqm, lawn_sqm=0, new_lawn=True, scope=MAKEOVER, edging_m=0):
+    """What the crew has to do: {tall, mid, low, groundcover (m²), stone, other, prepared_sqm, beds_sqm, turf_sqm,
+    edging_m}. Planting into an existing garden has no ground work."""
+    work = dict.fromkeys(WORK_LAYERS, 0)
+    for key, qty in counts.items():
+        pid, size = split_key(key)
+        item = items_by_id.get(pid)
+        if item is not None and qty > 0:
+            work[layer_for(item, size_of(item, size))] += qty
+    prepared, beds, turf = ground_areas(area_sqm, lawn_sqm, new_lawn) if scope != EXISTING else (0.0, 0.0, 0.0)
+    work.update(prepared_sqm=round(prepared, 1), beds_sqm=round(beds, 1), turf_sqm=round(turf, 1),
+                edging_m=round(max(0.0, float(edging_m or 0)), 1))
+    return work
+
+
+def work_hours(work, ps=None):
+    """Crew-hours for a work block, at the rate card's work rates."""
+    ps = ps or PricingSettings.current()
+    n = lambda key: float((work or {}).get(key) or 0)   # noqa: E731
+    r = lambda field: float(getattr(ps, field))         # noqa: E731
+    hours = (n('tall') * r('hours_tall') + n('mid') * r('hours_mid') + n('low') * r('hours_low')
+             + n('groundcover') * r('hours_groundcover_per_sqm')
+             + n('other') * r('hours_other') + n('stone') * r('hours_other') * float(STONE_LABOUR_SHARE)
+             + n('prepared_sqm') * r('hours_prep_per_sqm') + n('beds_sqm') * r('hours_beds_per_sqm')
+             + n('turf_sqm') * r('hours_turf_per_sqm') + n('edging_m') * r('hours_edging_per_m'))
+    return round(hours, 1)
+
+
+def crew_size_for(area_sqm):
+    """The crew a lot usually gets (the office's crew suggestion, BookingQueue crewRecommendation)."""
+    area = float(area_sqm or 0)
+    if not area:
+        return 2
+    return 1 if area < 100 else 2 if area <= 200 else 3
+
+
+def days_for(crew_hours, crew_count, ps=None):
+    """Working days for this much work: {crew_hours, crew_count, low, high}, or None when there is no work."""
+    ps = ps or PricingSettings.current()
+    per_day = max(1, int(crew_count or 1)) * float(ps.productive_hours_per_day)
+    if not crew_hours or crew_hours <= 0 or per_day <= 0:
+        return None
+    exact = crew_hours / per_day
+    low = max(1, math.ceil(exact - 0.05))   # a few minutes over a day isn't another day
+    return {'crew_hours': round(float(crew_hours), 1), 'crew_count': max(1, int(crew_count or 1)),
+            'low': low, 'high': max(low, math.ceil(exact * DURATION_SPREAD - 0.05))}
+
+
 def project_estimate(counts, items_by_id, area_sqm, ps=None, lawn_sqm=0, new_lawn=True, scope=MAKEOVER, edging_m=0):
     """
     counts: {item_id(str): quantity}; items_by_id: {str(id): InventoryItem}.
@@ -189,6 +256,8 @@ def project_estimate(counts, items_by_id, area_sqm, ps=None, lawn_sqm=0, new_law
     ps = ps or PricingSettings.current()
     area = max(0.0, float(area_sqm or 0))
     prepared, beds, turf = ground_areas(area, lawn_sqm, new_lawn)
+    work = work_quantities(counts, items_by_id, area, lawn_sqm, new_lawn, scope, edging_m)
+    work['crew_hours'] = work_hours(work, ps)
     has_lawn = float(lawn_sqm or 0) > 0
     plants = labour = compost = Decimal(0)
     holes = 0
@@ -257,6 +326,8 @@ def project_estimate(counts, items_by_id, area_sqm, ps=None, lawn_sqm=0, new_law
         'is_sample_rates': ps.is_sample,
         'rates': rate_snapshot(ps),
         'scope': scope,
+        'work': work,
+        'duration': days_for(work['crew_hours'], crew_size_for(area), ps),
     }
 
 
@@ -495,6 +566,16 @@ def pricing_settings(request):
     errors = {}
     for field in RATE_FIELDS:
         if field not in request.data:
+            continue
+        if field in WORK_LIMITS:   # crew-hours: a 0-hour day would make every job endless
+            low, high = WORK_LIMITS[field]
+            try:
+                value = Decimal(str(request.data[field]))
+                if not low <= value <= high:
+                    raise ValueError
+                setattr(ps, field, value.quantize(Decimal('0.01')))
+            except (ValueError, ArithmeticError):
+                errors[field] = f'Enter a number of hours from {low:g} to {high:g}.'
             continue
         try:
             value = Decimal(str(request.data[field]))

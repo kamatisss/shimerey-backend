@@ -9,6 +9,7 @@ from .cart import my_cart
 from .share import design_share, shared_design
 from .proposal import design_proposal
 from .crew_location import arrived, live_locations, report_location
+from .views_crew import CrewTimeOffViewSet
 from .crew_sync import crew_sync
 from .analytics import income_analytics
 from .portfolio import BusinessCredentialViewSet, PortfolioViewSet
@@ -46,6 +47,7 @@ router.register(r'projects', ProjectTrackerViewSet, basename='project')
 router.register(r'portfolio', PortfolioViewSet, basename='portfolio')
 router.register(r'business-credentials', BusinessCredentialViewSet, basename='business-credential')
 router.register(r'addresses', SavedAddressViewSet, basename='address')
+router.register(r'crew-time-off', CrewTimeOffViewSet, basename='crew-time-off')
 
 urlpatterns = [
     path('inventory-models/', inventory_models, name='inventory-models'),   # office: uploaded .glb models

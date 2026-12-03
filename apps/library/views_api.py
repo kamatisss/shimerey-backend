@@ -1,6 +1,7 @@
 import os
 import re
 import secrets
+from decimal import Decimal
 import json
 import logging
 import time
@@ -138,7 +139,7 @@ from rest_framework_simplejwt.views import TokenObtainPairView
 
 from .portfolio import create_portfolio_draft, sanitize_image
 from .file_checks import image_from_data_url, image_problem
-from . import activity, addresses, cart, cash, design_lock, design_preview, design_review, field_work, inventory, notifications, offline, paymongo, project_board, work_queues
+from . import activity, addresses, billing, cart, cash, crew_schedule, design_lock, duration, design_preview, design_review, field_work, inventory, job_materials, notifications, offline, paymongo, project_board, work_queues
 from .emails import send_payment_request_email
 
 from .models import (
@@ -146,7 +147,7 @@ from .models import (
     Order, OrderItem, Attendance, ProjectMilestone, StaffAttendance,
     StaffProfile, Notification, ServiceReview, ProductReview,
     ProjectTracker, ProjectHistoryLog, ProjectProgressMedia, PricingSettings,
-    ProjectPayment, ProjectPaymentRequest,
+    ProjectPayment, ProjectPaymentRequest, JobDecline,
 )
 from .serializers import (
     InventoryItemSerializer,
@@ -592,8 +593,106 @@ class ServiceBookingViewSet(viewsets.ModelViewSet):
         if end < start or (end - start).days >= work_queues.SCHEDULE_MAX_DAYS:
             return Response({'error': f'Pick a range of 1–{work_queues.SCHEDULE_MAX_DAYS} days.'},
                             status=status.HTTP_400_BAD_REQUEST)
-        crew = User.objects.filter(staff_profile__role='FIELD_CREW', is_active=True).order_by('first_name', 'username')
-        return Response(work_queues.booking_schedule(self.get_queryset(), start, end, crew))
+        return Response(work_queues.booking_schedule(self.get_queryset(), start, end, crew_schedule.active_crew()))
+
+    @action(detail=True, methods=['get'], url_path='crew-options', permission_classes=[IsOfficeAdmin])
+    def crew_options(self, request, pk=None):
+        """
+        GET /api/bookings/:id/crew-options/  The crew picker: every active crew member's standing across the job's
+        days (crew_schedule.for_booking), grouped: available · warn (other jobs, rest day) · unavailable (off, declined).
+        """
+        booking = self.get_object()
+        start, end = crew_schedule.span(booking)
+        rows = crew_schedule.for_booking(booking, crew_schedule.active_crew())
+        for r in rows:
+            r['group'] = ('unavailable' if r['state'] in crew_schedule.UNAVAILABLE
+                          else 'warn' if r['state'] in crew_schedule.WARN else 'available')
+        # "2 crew → about 4–5 days" (duration.py), so the office sees what each extra person buys
+        return Response({'start': start, 'end': end, 'crew': rows, 'days_by_crew': duration.by_crew_size(booking)})
+
+    # ── Job materials (panel revision 1, job_materials.py) ──
+
+    def _materials_booking(self, request):
+        """The booking, for its assigned crew (get_queryset only gives crew their own jobs) or the office."""
+        role = getattr(getattr(request.user, 'staff_profile', None), 'role', None)
+        if role != 'FIELD_CREW' and not IsOfficeAdmin().has_permission(request, self):
+            return None
+        return self.get_object()
+
+    @action(detail=True, methods=['get'], permission_classes=[IsAuthenticated])
+    def materials(self, request, pk=None):
+        """GET /api/bookings/:id/materials/  planned · taken · returned · lost · out, per item, and the history."""
+        booking = self._materials_booking(request)
+        if booking is None:
+            return Response({'error': 'Staff access required.'}, status=status.HTTP_403_FORBIDDEN)
+        return Response(job_materials.summary(booking))
+
+    def _materials_change(self, request, pk, fn, done):
+        booking = self._materials_booking(request)
+        if booking is None:
+            return Response({'error': 'Only the crew on this job or the office can do this.'}, status=status.HTTP_403_FORBIDDEN)
+        with transaction.atomic():
+            booking = ServiceBooking.objects.select_for_update().get(pk=booking.pk)
+            try:
+                result = fn(booking, request.user, request.data.get('lines'), request.data.get('note'))
+            except job_materials.MaterialsError as e:
+                return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        data = job_materials.summary(booking)
+        if isinstance(result, dict):
+            data['extra'] = result['extra']
+        data['done'] = done
+        return Response(data)
+
+    @action(detail=True, methods=['post'], permission_classes=[IsAuthenticated])
+    def checkout(self, request, pk=None):
+        """POST /api/bookings/:id/checkout/  {lines: [{item_id, quantity}], note}  Load the truck: stock −n, all or
+        nothing. Assigned crew or office, while the job is Preparing or Installing. Safe to resend (Idempotency-Key)."""
+        return self._materials_change(request, pk, job_materials.checkout, 'checkout')
+
+    @action(detail=True, methods=['post'], url_path='return', permission_classes=[IsAuthenticated])
+    def return_materials(self, request, pk=None):
+        """POST /api/bookings/:id/return/  {lines: [{item_id, quantity, damaged}], note}  Leftovers back (+stock) and
+        units lost on site (recorded only). Never more than is still out for the job."""
+        office = IsOfficeAdmin().has_permission(request, self)
+        return self._materials_change(
+            request, pk, lambda b, u, lines, note: job_materials.give_back(b, u, lines, note, office=office), 'return')
+
+    @action(detail=False, methods=['get'], url_path='materials-short', permission_classes=[IsOfficeAdmin])
+    def materials_short(self, request):
+        """GET /api/bookings/materials-short/  Items the next 7 days' confirmed jobs need beyond today's stock."""
+        return Response(job_materials.short_for_upcoming())
+
+    @action(detail=True, methods=['post'], permission_classes=[IsAuthenticated])
+    def decline(self, request, pk=None):
+        """
+        POST /api/bookings/:id/decline/  {reason, note}  An assigned crew member can't take this job (panel revision 3).
+        They are taken off it and the office is told (by push too when the visit is today or tomorrow); a job left
+        with no crew is back in "Needs crew". Not once they are clocked in to it: that's Report a problem.
+        Safe to resend from the offline outbox.
+        """
+        user = request.user
+        if getattr(getattr(user, 'staff_profile', None), 'role', None) != 'FIELD_CREW':
+            return Response({'error': 'Only the crew on this job can decline it.'}, status=status.HTTP_403_FORBIDDEN)
+        reason = str(request.data.get('reason') or '')
+        note = ' '.join(str(request.data.get('note') or '').split())[:300]
+        if reason not in dict(JobDecline.REASON_CHOICES):
+            return Response({'error': 'Pick a reason.'}, status=status.HTTP_400_BAD_REQUEST)
+        if reason == 'other' and not note:
+            return Response({'error': 'Say why you can’t take it.'}, status=status.HTTP_400_BAD_REQUEST)
+        with transaction.atomic():
+            booking = ServiceBooking.objects.select_for_update().filter(pk=pk).first()
+            if booking is None:
+                return Response({'error': 'Not found.'}, status=status.HTTP_404_NOT_FOUND)
+            error = crew_schedule.decline_error(booking, user)
+            if error:
+                recent = JobDecline.objects.filter(booking=booking, crew=user,
+                                                   created_at__gte=timezone.now() - datetime.timedelta(days=1)).first()
+                if recent and not booking.assigned_crew.filter(pk=user.pk).exists():
+                    return Response({'ok': True, 'booking': booking.id, 'late': recent.late})   # sent twice
+                return Response({'error': error}, status=status.HTTP_400_BAD_REQUEST)
+            dec = crew_schedule.decline_job(booking, user, reason, note, delay=offline.delay_note(request))
+            notifications.job_declined(dec)
+        return Response({'ok': True, 'booking': booking.id, 'late': dec.late})
 
     def perform_create(self, serializer):
         # `design` is checked by the serializer (customers attach only their own); a bad id is a 400 now,
@@ -610,6 +709,7 @@ class ServiceBookingViewSet(viewsets.ModelViewSet):
             project=tracker, status_reached=tracker.status, trigger_user=self.request.user,
             remarks='Project created from customer booking.',
         )
+        duration.refresh(booking)   # its working days and, from them, the expected finish
         notifications.booking_new(booking)
 
     # Customers may change their own request (date, time, address, notes), never its status or the
@@ -651,6 +751,7 @@ class ServiceBookingViewSet(viewsets.ModelViewSet):
                                                             'the customer and the crew.'})
         old_contact, old_notes = booking.contact_number, booking.notes
         booking = serializer.save()
+        duration.refresh(booking)   # a new date or design moves the expected finish
         if booking.scheduled_date != old_date:
             notifications.booking_rescheduled(booking, old_date, by_customer=by_customer)
         if by_customer and booking.service_address != old_address:
@@ -771,6 +872,9 @@ class ServiceBookingViewSet(viewsets.ModelViewSet):
             booking.cancel_reason, booking.cancelled_at = '', None
         booking.save()
         withdrawn = withdraw_open_payment_requests(booking, user) if cancel_reason else []
+        # Confirming the booking asks for the downpayment (billing.py): computed, never typed by the office
+        downpayment = (ask_downpayment(booking, user)
+                       if is_office_admin and old_status == 'Pending' and new_status == 'Preparing' else None)
         if reopening:
             # The crew were told they no longer need to go: they're unassigned; the office assigns again after confirming
             booking.assigned_crew.clear()
@@ -781,8 +885,13 @@ class ServiceBookingViewSet(viewsets.ModelViewSet):
                             link=notifications.booking_office_path(booking.id), booking=booking.id, note=note,
                             was_reason=was_reason)
 
+        materials_warning = []
         if new_status == 'For Review':
             notifications.job_review(booking, user)
+            # A reminder, not a lock: more went out than the design used, and none of it came back or was lost
+            materials_warning = job_materials.unaccounted(job_materials.summary(booking)['rows'])
+            if materials_warning:
+                notifications.materials_unaccounted(booking, user, materials_warning)
         elif old_status != new_status:
             notifications.booking_status_changed(booking, old_status, new_status, user, cancel_reason or note)
         if new_status == 'Finished':
@@ -812,7 +921,8 @@ class ServiceBookingViewSet(viewsets.ModelViewSet):
                             booking=booking.id, was=old_status, now=new_status)
 
         return Response({'status': new_status, 'cancel_reason': booking.cancel_reason,
-                         'withdrawn_requests': len(withdrawn)})
+                         'withdrawn_requests': len(withdrawn), 'materials_warning': materials_warning,
+                         'downpayment_request': payment_request_data(downpayment) if downpayment else None})
 
     RESCHEDULE_OPEN = ('Pending', 'Preparing', 'Installing')
 
@@ -856,6 +966,7 @@ class ServiceBookingViewSet(viewsets.ModelViewSet):
 
         booking.scheduled_date, booking.preferred_time = new_date, new_time
         booking.save(update_fields=['scheduled_date', 'preferred_time', 'updated_at'])
+        duration.refresh(booking)
         notifications.booking_rescheduled(booking, old_date, by_customer=False, old_time=old_time, reason=reason)
         activity.record(request.user, 'work', 'booking_rescheduled',
                         f'Moved booking #{booking.id} from {old_date:%b %d} ({self._time_words(old_time)}) to '
@@ -868,7 +979,10 @@ class ServiceBookingViewSet(viewsets.ModelViewSet):
                       .exclude(pk=booking.pk).exclude(status__in=['Finished', 'Completed', 'Cancelled']).count())
             if others:
                 busy.append({'name': member.get_full_name() or member.username, 'jobs': others})
-        return Response({**self.get_serializer(booking).data, 'crew_busy': busy})
+        # Assigned crew who are off on the new day(s): the office reassigns them (crew_schedule)
+        off = [{'id': r['id'], 'name': r['name'], 'reason': r['reason']}
+               for r in crew_schedule.for_booking(booking, booking.assigned_crew.all()) if r['state'] == 'off']
+        return Response({**self.get_serializer(booking).data, 'crew_busy': busy, 'crew_unavailable': off})
 
     @action(detail=True, methods=['get'], permission_classes=[IsOfficeAdmin])
     def history(self, request, pk=None):
@@ -1324,7 +1438,32 @@ class ServiceBookingViewSet(viewsets.ModelViewSet):
 
         # Capture previously assigned IDs so we only notify newcomers
         previously_assigned = set(booking.assigned_crew.values_list('id', flat=True))
+
+        # Their day (crew_schedule, panel revision 8), checked for newcomers only so editing a crew never gets stuck:
+        # off or declined → refused unless the office gives a reason; other jobs or a rest day → saved with a warning
+        newcomers = [u for u in crew_users if u.id not in previously_assigned]
+        standing = crew_schedule.for_booking(booking, newcomers) if newcomers else []
+        blocked = [r for r in standing if r['state'] in crew_schedule.UNAVAILABLE]
+        override = ' '.join(str(request.data.get('override_reason') or '').split())[:200]
+        if blocked and not override:
+            who = '; '.join(f"{r['name']} ({r['reason']})" for r in blocked)
+            return Response({'error': f'Not available: {who}. Pick someone else, or give a reason to assign anyway.',
+                             'unavailable': [{k: r[k] for k in ('id', 'name', 'state', 'reason')} for r in blocked]},
+                            status=status.HTTP_409_CONFLICT)
+        warnings = [f"{r['name']}: {r['reason']}" for r in standing if r['state'] in crew_schedule.WARN]
         booking.assigned_crew.set(crew_users)
+        duration.refresh(booking)   # more crew, fewer days (panel revision 4)
+        if blocked:
+            note = f"Assigned anyway: {'; '.join(r['name'] + ' (' + r['reason'] + ')' for r in blocked)}. Reason: {override}"
+            activity.record(request.user, 'work', 'crew_override', f'Booking #{booking.id}: {note}',
+                            link=notifications.booking_office_path(booking.id), booking=booking.id,
+                            crew=[r['id'] for r in blocked], reason=override)
+            tracker = ProjectTracker.objects.filter(booking=booking).first()
+            if tracker:
+                ProjectHistoryLog.objects.create(project=tracker, status_reached=tracker.status,
+                                                 trigger_user=request.user, remarks=note)
+        if newcomers:   # declined jobs that now have someone new are dealt with
+            JobDecline.objects.filter(booking=booking, reassigned_at__isnull=True).update(reassigned_at=timezone.now())
 
         added = [u for u in crew_users if u.id not in previously_assigned]
         kept = {u.id for u in crew_users}
@@ -1338,7 +1477,7 @@ class ServiceBookingViewSet(viewsets.ModelViewSet):
                             link=notifications.booking_office_path(booking.id), booking=booking.id,
                             added=[u.id for u in added], removed=[u.id for u in removed])
 
-        return Response(ServiceBookingSerializer(booking, context={'request': request}).data)
+        return Response({**ServiceBookingSerializer(booking, context={'request': request}).data, 'warnings': warnings})
 
     @action(detail=True, methods=['get'], url_path='generate_pdf', permission_classes=[IsAuthenticated])
     def generate_pdf(self, request, pk=None):
@@ -1902,7 +2041,7 @@ class OrderViewSet(viewsets.ReadOnlyModelViewSet):
             return self._customer_cancel(request, instance)
         with transaction.atomic():
             if instance.status not in ('Cancelled', 'Delivered'):
-                paymongo.release_stock(instance)
+                paymongo.release_stock(instance, 'deleted by the office', user=request.user)
             instance.delete()
         if instance.paymongo_checkout_id:
             paymongo.expire_checkout_session(instance.paymongo_checkout_id)
@@ -1920,7 +2059,7 @@ class OrderViewSet(viewsets.ReadOnlyModelViewSet):
             order = Order.objects.select_for_update().get(pk=instance.pk)
             if order.status != 'Pending' or order.payment_status == 'Paid':
                 return refused   # a paid order needs a refund from staff, not a quiet cancel
-            paymongo.release_stock(order)
+            paymongo.release_stock(order, 'cancelled by the customer', user=request.user)
             order.status = 'Cancelled'
             order.save(update_fields=['status'])
             notifications.order_withdrawn(order)   # the office may be about to pack it
@@ -2117,6 +2256,7 @@ def checkout(request):
                 payment_method=payment_method,
                 receipt_token=secrets.token_urlsafe(32),
                 total_price=0,
+                stock_state='reserved',   # its items are held below (inventory.hold_for_order)
             )
             addresses.apply_to_order(order, delivery)
             order.save()
@@ -2134,10 +2274,9 @@ def checkout(request):
                 if inventory_item.stock_quantity < quantity:
                     raise ValueError(f"Insufficient stock for {inventory_item.name}. Available: {inventory_item.stock_quantity}")
 
-                inventory_item.stock_quantity -= quantity
-                inventory_item.save(update_fields=['stock_quantity'])
-                inventory.record(inventory_item, -quantity, 'sale', user=request.user if request.user.is_authenticated else None,
-                                 note=f'Order #{order.id}')
+                # Held for this order: no longer for sale, still on the shelf until the office packs it
+                inventory.hold_for_order(inventory_item, quantity, order,
+                                         user=request.user if request.user.is_authenticated else None)
 
                 OrderItem.objects.create(
                     order=order,
@@ -2291,6 +2430,7 @@ def paymongo_webhook(request):
 def payment_request_data(req):
     return {
         'id': req.id,
+        'kind': req.kind,
         'label': req.label,
         'amount': float(req.amount),
         'status': req.status,
@@ -2299,6 +2439,90 @@ def payment_request_data(req):
         'paid_at': req.paid_at,
         'pay_url': f"{settings.FRONTEND_URL}/pay/{req.token}",
     }
+
+
+def create_payment_request(tracker, kind, user):
+    """
+    Ask the customer for the downpayment or the balance: billing.py works out the amount (the office never types
+    it). Makes the /pay/<token> link and tells the customer (bell + email). Returns (request, email sent, email
+    message); raises billing.BillingError when there is nothing to ask for. Locked, so two clicks make one link.
+    """
+    ps = PricingSettings.current()
+    with transaction.atomic():
+        tracker = ProjectTracker.objects.select_for_update().select_related('booking__user').get(pk=tracker.pk)
+        amount = billing.amount_for(tracker, kind, ps)
+        label = billing.label_for(kind, ps)
+        req = ProjectPaymentRequest.objects.create(project=tracker, kind=kind, label=label, amount=amount,
+                                                   token=secrets.token_urlsafe(32), created_by=user)
+        ProjectHistoryLog.objects.create(project=tracker, status_reached=tracker.status, trigger_user=user,
+                                         remarks=f"Payment requested: ₱{amount:,.2f} — {label}")
+    activity.record(user, 'money', 'payment_requested',
+                    f'Asked for ₱{amount:,.2f} on booking #{tracker.booking_id} — {label}',
+                    link=notifications.booking_office_path(tracker.booking_id), booking=tracker.booking_id)
+    notifications.notify([tracker.booking.user], 'payment_request',
+                         f"Payment request for your project: {label} ₱{amount:,.2f}. "
+                         "Pay online with QR Ph, GCash, Maya or card.", link=f'/pay/{req.token}')
+    sent, email_message = send_payment_request_email(req)
+    return req, sent, email_message
+
+
+def ask_downpayment(booking, user):
+    """Confirming a booking asks for the downpayment, once. None when there is nothing to ask for
+    (no contract price yet, 0% in Pricing, already paid, or a link is already open)."""
+    tracker = getattr(booking, 'tracker', None)
+    if tracker is None:
+        return None
+    try:
+        return create_payment_request(tracker, billing.DOWNPAYMENT, user)[0]
+    except billing.BillingError:
+        return None
+
+
+def withdraw_payment_request(req, user, remarks):
+    """Cancel an open link (unless PayMongo says it was paid a moment ago) and expire its checkout. True if cancelled."""
+    req = paymongo.sync_project_request_payment(req)
+    if req.status != 'PENDING':
+        return False
+    req.status = 'CANCELLED'
+    req.save(update_fields=['status'])
+    if req.paymongo_checkout_id:
+        paymongo.expire_checkout_session(req.paymongo_checkout_id)
+    ProjectHistoryLog.objects.create(project=req.project, status_reached=req.project.status, trigger_user=user,
+                                     remarks=remarks)
+    return True
+
+
+def reprice_downpayment(tracker, user):
+    """
+    The contract price changed: an unpaid downpayment link follows it. The new amount replaces the old one on
+    the same link (any open PayMongo checkout still holds the old amount, so it is expired), and the customer is
+    told. When nothing is left to pay on it, the link is withdrawn.
+    """
+    ps = PricingSettings.current()
+    for req in list(tracker.payment_requests.filter(status='PENDING', kind=billing.DOWNPAYMENT)):
+        req = paymongo.sync_project_request_payment(req)
+        if req.status != 'PENDING':
+            continue
+        tracker.refresh_from_db(fields=['total_price', 'remaining_balance'])
+        others = sum((r.amount for r in tracker.payment_requests.filter(status='PENDING').exclude(pk=req.pk)), Decimal(0))
+        new = min(billing.downpayment_due(tracker, ps), max(Decimal(0), tracker.remaining_balance - others))
+        if new <= 0:
+            if withdraw_payment_request(req, user, f'Downpayment link withdrawn after the price change: nothing left to '
+                                                   f'pay on it (it asked for ₱{req.amount:,.2f})'):
+                notifications.payment_request_withdrawn(req)
+            continue
+        if new == req.amount:
+            continue
+        old = req.amount
+        if req.paymongo_checkout_id:
+            paymongo.expire_checkout_session(req.paymongo_checkout_id)
+        req.amount, req.paymongo_checkout_id = new, ''
+        req.save(update_fields=['amount', 'paymongo_checkout_id'])
+        ProjectHistoryLog.objects.create(project=tracker, status_reached=tracker.status, trigger_user=user,
+                                         remarks=f'Downpayment link updated with the contract price: ₱{old:,.2f} → ₱{new:,.2f}')
+        notifications.notify([tracker.booking.user], 'payment_request',
+                             f'Your downpayment is now ₱{new:,.2f} because the project price changed. '
+                             'The same payment link asks for the new amount.', link=f'/pay/{req.token}')
 
 
 def _payment_request_by_token(token):
@@ -3343,7 +3567,14 @@ class ProjectTrackerViewSet(viewsets.ModelViewSet):
 
     def perform_update(self, serializer):
         old_price = serializer.instance.total_price
+        # The end date: a date the office types is theirs; clearing it goes back to the work estimate (duration.py)
+        if 'estimated_end_date' in serializer.validated_data:
+            typed = serializer.validated_data['estimated_end_date']
+            serializer.validated_data['end_date_source'] = 'office' if typed else 'auto'
         tracker = serializer.save()
+        if tracker.end_date_source == 'auto' and 'estimated_end_date' in serializer.validated_data:
+            duration.refresh(tracker.booking)
+            tracker.refresh_from_db()
         if tracker.total_price != old_price:
             ProjectHistoryLog.objects.create(
                 project=tracker, status_reached=tracker.status, trigger_user=self.request.user,
@@ -3353,6 +3584,7 @@ class ProjectTrackerViewSet(viewsets.ModelViewSet):
                             f'Changed the contract price of booking #{tracker.booking_id}: '
                             f'₱{old_price:,.2f} → ₱{tracker.total_price:,.2f}',
                             link=notifications.booking_office_path(tracker.booking_id), booking=tracker.booking_id)
+            reprice_downpayment(tracker, self.request.user)
 
     # ── GET /api/projects/board/ ─────────────────────────────────────────────
     @action(detail=False, methods=['get'])
@@ -3435,15 +3667,24 @@ class ProjectTrackerViewSet(viewsets.ModelViewSet):
     # ── POST /api/projects/<id>/record-payment/ ──────────────────────────────
     @action(detail=True, methods=['post'], url_path='record-payment')
     def record_payment(self, request, pk=None):
-        """Reduce the remaining balance and keep an audit entry for the payment."""
+        """
+        Record a payment received in person: {kind: 'downpayment' | 'balance' | 'other', method, remarks}.
+        Downpayment and full balance are worked out by billing.py; only 'other' (a partial payment) sends an amount.
+        Open payment links the payment covers are withdrawn, so the customer is never asked twice.
+        """
         from decimal import Decimal, InvalidOperation
         tracker = self.get_object()
-        try:
-            amount = Decimal(str(request.data.get('amount'))).quantize(Decimal('0.01'))
-        except (InvalidOperation, TypeError, ValueError):
-            return Response({'error': 'amount must be a number.'}, status=status.HTTP_400_BAD_REQUEST)
-        if amount <= 0:
-            return Response({'error': 'amount must be greater than zero.'}, status=status.HTTP_400_BAD_REQUEST)
+        kind = str(request.data.get('kind') or billing.OTHER)
+        amount = None
+        if kind == billing.OTHER:
+            try:
+                amount = Decimal(str(request.data.get('amount'))).quantize(Decimal('0.01'))
+            except (InvalidOperation, TypeError, ValueError):
+                return Response({'error': 'amount must be a number.'}, status=status.HTTP_400_BAD_REQUEST)
+            if amount <= 0:
+                return Response({'error': 'amount must be greater than zero.'}, status=status.HTTP_400_BAD_REQUEST)
+        elif kind not in billing.REQUEST_KINDS:
+            return Response({'error': 'kind must be downpayment, balance or other.'}, status=status.HTTP_400_BAD_REQUEST)
         method = request.data.get('method') or 'cash'
         if method not in dict(ProjectPayment.METHODS) or method == 'online':
             return Response({'error': 'method must be cash, bank, ewallet or other.'}, status=status.HTTP_400_BAD_REQUEST)
@@ -3451,6 +3692,11 @@ class ProjectTrackerViewSet(viewsets.ModelViewSet):
         with transaction.atomic():
             # Locked so two people recording at once can't take the balance below zero
             tracker = ProjectTracker.objects.select_for_update().get(pk=tracker.pk)
+            if amount is None:
+                try:
+                    amount = billing.cash_amount_for(tracker, kind)
+                except billing.BillingError as e:
+                    return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
             if amount > tracker.remaining_balance:
                 return Response(
                     {'error': f'amount exceeds the remaining balance of ₱{tracker.remaining_balance:,.2f}.'},
@@ -3460,11 +3706,21 @@ class ProjectTrackerViewSet(viewsets.ModelViewSet):
             tracker.save()
             ProjectPayment.objects.create(project=tracker, amount=amount, method=method, received_by=request.user,
                                           note=note, paid_at=timezone.now())
+            what = {billing.DOWNPAYMENT: 'downpayment ', billing.BALANCE: 'full balance '}.get(kind, '')
             ProjectHistoryLog.objects.create(
                 project=tracker, status_reached=tracker.status, trigger_user=request.user,
-                remarks=f"Payment received ({dict(ProjectPayment.METHODS)[method].lower()}): ₱{amount:,.2f} "
+                remarks=f"Payment received ({what}{dict(ProjectPayment.METHODS)[method].lower()}): ₱{amount:,.2f} "
                         f"(balance ₱{tracker.remaining_balance:,.2f})" + (f" — {note}" if note else ''),
             )
+        # The links this payment covers: the downpayment link, or every link once the balance is paid
+        covered = tracker.payment_requests.filter(status='PENDING')
+        if kind == billing.DOWNPAYMENT:
+            covered = covered.filter(kind=billing.DOWNPAYMENT)
+        elif tracker.remaining_balance > 0:
+            covered = covered.none()
+        for req in list(covered):
+            withdraw_payment_request(req, request.user, f'Payment link withdrawn: paid in person '
+                                                        f'(₱{req.amount:,.2f} — {req.label})')
         activity.record(request.user, 'money', 'payment_recorded',
                         f'Recorded a ₱{amount:,.2f} payment on booking #{tracker.booking_id} '
                         f'(balance now ₱{tracker.remaining_balance:,.2f})' + (f' — {note}' if note else ''),
@@ -3476,8 +3732,8 @@ class ProjectTrackerViewSet(viewsets.ModelViewSet):
     # ── GET/POST /api/projects/<id>/payment-requests/ ────────────────────────
     @action(detail=True, methods=['get', 'post'], url_path='payment-requests')
     def payment_requests(self, request, pk=None):
-        """List a project's payment requests, or (office admin) ask the customer for a payment."""
-        from decimal import Decimal, InvalidOperation
+        """List a project's payment requests, or (office admin) ask the customer for the downpayment or the
+        balance: {kind: 'downpayment' | 'balance'}. The amount is worked out by billing.py, never sent."""
         tracker = self.get_object()
         if request.method == 'GET':
             return Response([payment_request_data(r) for r in tracker.payment_requests.all()])
@@ -3485,34 +3741,9 @@ class ProjectTrackerViewSet(viewsets.ModelViewSet):
         if not IsOfficeAdmin().has_permission(request, self):
             return Response({'error': 'Office admins only.'}, status=status.HTTP_403_FORBIDDEN)
         try:
-            amount = Decimal(str(request.data.get('amount'))).quantize(Decimal('0.01'))
-        except (InvalidOperation, TypeError, ValueError):
-            return Response({'error': 'amount must be a number.'}, status=status.HTTP_400_BAD_REQUEST)
-        if amount <= 0:
-            return Response({'error': 'amount must be greater than zero.'}, status=status.HTTP_400_BAD_REQUEST)
-        # Open requests count against the balance, so the customer is never asked twice for the same money
-        pending = sum(r.amount for r in tracker.payment_requests.filter(status='PENDING'))
-        available = tracker.remaining_balance - pending
-        if amount > available:
-            return Response({'error': f'amount exceeds the ₱{available:,.2f} not yet paid or requested.'},
-                            status=status.HTTP_400_BAD_REQUEST)
-        label = (request.data.get('label') or 'Downpayment').strip()[:120]
-
-        req = ProjectPaymentRequest.objects.create(
-            project=tracker, label=label, amount=amount,
-            token=secrets.token_urlsafe(32), created_by=request.user,
-        )
-        ProjectHistoryLog.objects.create(
-            project=tracker, status_reached=tracker.status, trigger_user=request.user,
-            remarks=f"Payment requested: ₱{amount:,.2f} — {label}",
-        )
-        activity.record(request.user, 'money', 'payment_requested',
-                        f'Asked for ₱{amount:,.2f} on booking #{tracker.booking_id} — {label}',
-                        link=notifications.booking_office_path(tracker.booking_id), booking=tracker.booking_id)
-        notifications.notify([tracker.booking.user], 'payment_request',
-                             f"Payment request for your project: {label} ₱{amount:,.2f}. "
-                             "Pay online with QR Ph, GCash, Maya or card.", link=f'/pay/{req.token}')
-        sent, email_message = send_payment_request_email(req)
+            req, sent, email_message = create_payment_request(tracker, str(request.data.get('kind') or ''), request.user)
+        except billing.BillingError as e:
+            return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
         return Response({**payment_request_data(req), 'email_sent': sent, 'email_message': email_message},
                         status=status.HTTP_201_CREATED)
 

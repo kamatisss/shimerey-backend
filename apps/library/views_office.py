@@ -84,6 +84,7 @@ def business_data(bp):
         'email': bp.email, 'address': bp.address, 'service_area': bp.service_area,
         'social': {k: getattr(bp, k) for k in LINK_FIELDS},
         'base': {'lat': bp.base_lat, 'lng': bp.base_lng} if bp.base_lat is not None else None,
+        'min_lead_days': bp.min_lead_days,   # public: the customers' date pickers start at today + this
         'updated_at': bp.updated_at, 'updated_by': _name(bp.updated_by),
     }
 
@@ -149,6 +150,16 @@ def business_profile(request):
                 setattr(bp, field, value)
             except ValidationError:
                 errors[field] = f'Paste the full https:// link to your {host} page.'
+    if 'min_lead_days' in d:
+        raw = d['min_lead_days']
+        raw = raw.strip() if isinstance(raw, str) else raw
+        # A whole number of days: 5 or "5", never 1.5, "two", true or empty
+        if isinstance(raw, str) and raw.isdigit():
+            raw = int(raw)
+        if isinstance(raw, int) and not isinstance(raw, bool) and 0 <= raw <= BusinessProfile.MAX_LEAD_DAYS:
+            bp.min_lead_days = raw
+        else:
+            errors['min_lead_days'] = f'Enter a whole number of days from 0 to {BusinessProfile.MAX_LEAD_DAYS}.'
     if 'base' in d:
         base = d['base']
         if base in (None, ''):
@@ -170,7 +181,7 @@ def business_profile(request):
     changed = [k for k in after if k not in ('updated_at', 'updated_by') and after[k] != before[k]]
     if changed:
         labels = {'social': 'social links', 'founded_year': 'founded year', 'service_area': 'service area',
-                  'base': 'crew base location'}
+                  'base': 'crew base location', 'min_lead_days': 'minimum days’ notice for bookings'}
         activity.record(request.user, 'settings', 'business_profile_changed',
                         'Updated the business profile: ' + ', '.join(labels.get(k, k) for k in changed),
                         link='/admin-settings', fields=changed)

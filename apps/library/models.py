@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from django.db import models
 from django.core.validators import MinValueValidator, MaxValueValidator
 from django.contrib.auth.models import User
@@ -24,7 +26,10 @@ class InventoryItem(models.Model):
     feature_type = models.CharField(max_length=10, choices=FEATURE_TYPE_CHOICES, blank=True, default='',
                                     help_text="How the AI Designer places it. Empty = by category. Not for plants.")
     description = models.TextField(blank=True)
+    # Available to sell: what the shop, the AI Designer and checkout can still take (inventory.py)
     stock_quantity = models.IntegerField(default=0)
+    # Sold but not packed yet: still on the shelf, no longer for sale. On the shelf = stock_quantity + this.
+    reserved_quantity = models.PositiveIntegerField(default=0)
     unit_price = models.DecimalField(max_digits=10, decimal_places=2)
     image_url = models.CharField(max_length=500, blank=True)
     # A 3D model's file name: one bundled with the frontend (e.g. "bamboo.glb", public/models/, data/modelCatalog.js)
@@ -150,6 +155,11 @@ class InventoryItem(models.Model):
     def is_low_stock(self):
         return self.stock_quantity <= self.reorder_level
 
+    @property
+    def on_shelf(self):
+        """What is physically there: available to sell plus units held for orders not packed yet."""
+        return self.stock_quantity + self.reserved_quantity
+
 
 class StockMovement(models.Model):
     """Every change to an item's stock, newest first: who, why, by how much, and what was left."""
@@ -158,12 +168,27 @@ class StockMovement(models.Model):
         ('restock',   'Restock / delivery received'),
         ('damaged',   'Damaged, dead or lost'),
         ('count',     'Stock count correction'),
-        ('sale',      'Sold (order)'),
-        ('released',  'Returned to stock (order cancelled or expired)'),
+        ('sale',      'Sold (order): held until packed'),
+        ('packed',    'Packed for an order: left the shelf'),
+        ('released',  'Back for sale (order cancelled or expired before packing)'),
+        ('returned',  'Back on the shelf (packed order cancelled)'),
+        ('job_out',   'Taken for a job (crew checkout)'),
+        ('job_return', 'Returned from a job (leftovers)'),
+        ('job_lost',  'Lost or died on a job (already taken out)'),
     ]
     item = models.ForeignKey(InventoryItem, on_delete=models.CASCADE, related_name='stock_movements')
+    # change / quantity_after: what is available to sell. shelf_change: what physically came or went (a sale
+    # holds units on the shelf: 0; packing takes them off: −n). Rows from before holds existed have no shelf numbers.
     change = models.IntegerField()
     quantity_after = models.IntegerField()
+    shelf_change = models.IntegerField(null=True, blank=True)
+    reserved_after = models.IntegerField(null=True, blank=True)
+    order = models.ForeignKey('Order', on_delete=models.SET_NULL, null=True, blank=True, related_name='stock_movements')
+    # The job it was taken for or returned from (job_materials.py, capstone panel revision 1)
+    booking = models.ForeignKey('ServiceBooking', on_delete=models.SET_NULL, null=True, blank=True,
+                                related_name='stock_movements')
+    # job_lost changes no stock (the units left with the checkout): how many is kept here
+    units = models.PositiveIntegerField(null=True, blank=True)
     reason = models.CharField(max_length=10, choices=REASONS)
     note = models.CharField(max_length=200, blank=True, default='')
     user = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
@@ -418,6 +443,10 @@ class ProjectMilestone(models.Model):
         return f"{self.get_phase_display()} for Booking #{self.booking_id} ({self.completion_pct}%)"
 
 
+def default_work_days():
+    return [0, 1, 2, 3, 4, 5]   # Monday to Saturday
+
+
 class StaffProfile(models.Model):
     ROLE_CHOICES = [
         ('OFFICE_ADMIN', 'Office Admin'),
@@ -430,9 +459,58 @@ class StaffProfile(models.Model):
     sync_waiting = models.PositiveIntegerField(default=0)
     sync_failed = models.PositiveIntegerField(default=0)
     sync_oldest_at = models.DateTimeField(null=True, blank=True)
+    # Field crew: the weekdays they normally work (0 = Monday). A job on another day is a warning, never a block.
+    work_days = models.JSONField(default=default_work_days, blank=True)
 
     def __str__(self):
         return f"{self.user.username} — {self.get_role_display()}"
+
+
+class CrewTimeOff(models.Model):
+    """
+    Days a crew member can't work (capstone panel revision 8). Crew mark their own, the office marks anyone's;
+    there is no approval step. The office may cancel an entry, with a reason the crew member is told.
+    Rules: crew_schedule.py.
+    """
+    KIND_CHOICES = [('leave', 'Leave'), ('sick', 'Sick'), ('day_off', 'Day off'), ('training', 'Training'),
+                    ('other', 'Other')]
+    crew = models.ForeignKey(User, on_delete=models.CASCADE, related_name='time_off')
+    start = models.DateField()
+    end = models.DateField()   # inclusive
+    kind = models.CharField(max_length=10, choices=KIND_CHOICES, default='day_off')
+    note = models.CharField(max_length=200, blank=True, default='')   # seen by the office and the crew member
+    created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+    cancelled_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    cancel_reason = models.CharField(max_length=200, blank=True, default='')
+
+    class Meta:
+        ordering = ['start', 'id']
+        indexes = [models.Index(fields=['crew', 'end'])]
+
+    def __str__(self):
+        return f'{self.crew.username} {self.kind} {self.start}–{self.end}'
+
+
+class JobDecline(models.Model):
+    """A crew member said they can't take an assigned job (panel revision 3); they were taken off it."""
+    REASON_CHOICES = [
+        ('sick', 'Sick or emergency'), ('other_job', 'Already have another job'),
+        ('transport', 'No transport or too far'), ('tools', 'Lacking tools or skills'),
+        ('leave', 'Personal leave'), ('other', 'Other'),
+    ]
+    booking = models.ForeignKey('ServiceBooking', on_delete=models.CASCADE, related_name='declines')
+    crew = models.ForeignKey(User, on_delete=models.CASCADE, related_name='job_declines')
+    reason = models.CharField(max_length=12, choices=REASON_CHOICES)
+    note = models.CharField(max_length=300, blank=True, default='')
+    late = models.BooleanField(default=False)   # the visit was today or tomorrow
+    time_off = models.ForeignKey(CrewTimeOff, on_delete=models.SET_NULL, null=True, blank=True, related_name='declines')
+    created_at = models.DateTimeField(auto_now_add=True)
+    reassigned_at = models.DateTimeField(null=True, blank=True)   # the office assigned new crew afterwards
+
+    class Meta:
+        ordering = ['-created_at']
 
 
 class StaffAttendance(models.Model):
@@ -533,6 +611,12 @@ class Order(models.Model):
     # COD only: set when the crew member hands the cash to the office (see CashHandover)
     cash_handover    = models.ForeignKey('CashHandover', on_delete=models.SET_NULL, null=True, blank=True, related_name='orders')
     refunded_at      = models.DateTimeField(null=True, blank=True)  # when staff marked the online refund done
+    # What this order holds in stock (inventory.py): checkout holds its items (reserved), packing takes them off
+    # the shelf (packed), a cancel or expiry gives them back (released). 'none' = made outside checkout (demo data,
+    # Django admin): it never took stock, so cancelling it gives nothing back.
+    STOCK_STATES = [('none', 'Holds no stock'), ('reserved', 'Held, not packed'), ('packed', 'Packed'),
+                    ('released', 'Given back')]
+    stock_state      = models.CharField(max_length=10, choices=STOCK_STATES, default='none')
 
     class Meta:
         # Staff work queues filter by status / payment and sort by age (work_queues.py)
@@ -646,6 +730,11 @@ class ProjectTracker(models.Model):
         related_name='supervised_projects'
     )
     estimated_end_date = models.DateField(null=True, blank=True)
+    # The work estimate (duration.py): {crew_hours, crew_count, low, high} working days. The end date follows it
+    # while end_date_source is 'auto'; a date the office types is theirs ('office') until they clear it.
+    work_estimate = models.JSONField(null=True, blank=True)
+    END_DATE_SOURCES = [('auto', 'From the work estimate'), ('office', 'Set by the office')]
+    end_date_source = models.CharField(max_length=6, choices=END_DATE_SOURCES, default='auto')
     total_price = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     remaining_balance = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -676,7 +765,13 @@ class ProjectPaymentRequest(models.Model):
         ('PAID',      'Paid'),
         ('CANCELLED', 'Cancelled'),
     ]
+    KIND_CHOICES = [
+        ('downpayment', 'Downpayment'),   # contract price × the rate card's downpayment % (billing.py)
+        ('balance',     'Balance'),       # what is still owed and not in another open link
+        ('other',       'Other'),         # links made before amounts were computed
+    ]
     project = models.ForeignKey(ProjectTracker, on_delete=models.CASCADE, related_name='payment_requests')
+    kind = models.CharField(max_length=12, choices=KIND_CHOICES, default='other')
     label = models.CharField(max_length=120, default='Downpayment')
     amount = models.DecimalField(max_digits=12, decimal_places=2)
     status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='PENDING')
@@ -926,8 +1021,30 @@ class PricingSettings(models.Model):
     minimum_project = models.DecimalField(max_digits=12, decimal_places=2, default=15000)
     estimate_range_percent = models.DecimalField(max_digits=5, decimal_places=2, default=10,
                                                  help_text='Estimates are shown as ± this %')
+    # The downpayment is computed from this, never typed (billing.py); asked for when a booking is confirmed
+    downpayment_percent = models.DecimalField(max_digits=5, decimal_places=2, default=50,
+                                              help_text='Downpayment asked when a booking is confirmed, % of the contract price')
     vat_registered = models.BooleanField(default=False)
     vat_percent = models.DecimalField(max_digits=5, decimal_places=2, default=12)
+    # Work rates: crew-hours per unit of work, for the project length (duration.py, panel revision 4).
+    # Sample figures for a residential crew, like the prices above, until the owner saves their own.
+    hours_tall = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal('1.5'), help_text='Crew-hours per tree or palm planted')
+    hours_mid = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal('0.4'), help_text='Crew-hours per shrub')
+    hours_low = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal('0.1'), help_text='Crew-hours per flower or low plant')
+    hours_groundcover_per_sqm = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal('0.25'),
+                                                    help_text='Crew-hours per m² of groundcover planted')
+    hours_other = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal('0.5'),
+                                      help_text='Crew-hours per boulder, bench or other feature placed (small stones: a fifth)')
+    hours_prep_per_sqm = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal('0.12'),
+                                             help_text='Crew-hours per m² of site preparation')
+    hours_beds_per_sqm = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal('0.2'),
+                                             help_text='Crew-hours per m² of bed soil, compost and mulch')
+    hours_turf_per_sqm = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal('0.08'),
+                                             help_text='Crew-hours per m² of sod laid')
+    hours_edging_per_m = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal('0.2'),
+                                             help_text='Crew-hours per metre of bed edging')
+    productive_hours_per_day = models.DecimalField(max_digits=4, decimal_places=2, default=Decimal('6.5'),
+                                                   help_text='Hours a crew member actually works on site in a day (of 8)')
     # Shop
     shipping_fee = models.DecimalField(max_digits=10, decimal_places=2, default=150,
                                        help_text='Flat delivery fee per shop order')
@@ -1173,11 +1290,21 @@ class BusinessProfile(models.Model):
     facebook = models.URLField(blank=True, default='')
     instagram = models.URLField(blank=True, default='')
     tiktok = models.URLField(blank=True, default='')
+    # Minimum notice for a booking: a customer can book at the earliest today + this many days (Manila day).
+    # 0 = same day. Checked in ServiceBookingSerializer.validate_scheduled_date; the office's Reschedule ignores it.
+    MAX_LEAD_DAYS = 60
+    min_lead_days = models.PositiveSmallIntegerField(default=2, validators=[MaxValueValidator(MAX_LEAD_DAYS)],
+                                                     help_text="Minimum days' notice for a customer booking (0 = same day)")
     updated_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     updated_at = models.DateTimeField(auto_now=True)
 
     def __str__(self):
         return self.name
+
+    def earliest_booking_date(self):
+        """The first day a customer may book: today in Manila plus the minimum notice."""
+        import datetime
+        return timezone.localdate() + datetime.timedelta(days=self.min_lead_days)
 
     @classmethod
     def current(cls):

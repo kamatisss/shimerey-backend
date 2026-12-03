@@ -20,11 +20,10 @@ from decimal import Decimal, ROUND_HALF_UP
 import requests
 from django.conf import settings
 from django.db import transaction
-from django.db.models import F
 from django.utils import timezone
 
 from . import notifications
-from .models import InventoryItem, Order, ProjectHistoryLog, ProjectPayment, ProjectPaymentRequest, ProjectTracker
+from .models import Order, ProjectHistoryLog, ProjectPayment, ProjectPaymentRequest, ProjectTracker
 
 logger = logging.getLogger(__name__)
 
@@ -171,8 +170,13 @@ def mark_order_paid(order, payment):
         # Paid at the last second after the order expired or the customer cancelled it, so its stock
         # was already released: keep the money, flag it for staff
         paid_after_expiry = order.payment_status == 'Expired' or order.status == 'Cancelled'
+        short = []
         if paid_after_expiry:
-            logger.error('Order #%s was paid after it expired or was cancelled; stock must be re-checked by staff.', order.id)
+            # Its hold was given back when it expired: hold the items again, or tell the office what is short
+            from .inventory import hold_again
+            short = hold_again(order)
+            if short:
+                logger.error('Order #%s was paid after it expired; not enough stock of %s.', order.id, ', '.join(short))
         order.payment_status = 'Paid'
         order.paymongo_payment_id = payment.get('id', '')
         order.paid_at = timezone.now()
@@ -182,7 +186,7 @@ def mark_order_paid(order, payment):
         notifications.order_new(order)   # online orders reach the office once they are paid
         notifications.order_paid(order)
         if paid_after_expiry:
-            notifications.order_late_payment(order)
+            notifications.order_late_payment(order, short)
     return order
 
 
@@ -286,7 +290,7 @@ def expire_unpaid_online_orders():
             locked = Order.objects.select_for_update().get(pk=order.pk)
             if locked.payment_status != 'Pending' or locked.status != 'Pending':
                 continue
-            release_stock(locked)
+            release_stock(locked, 'expired (not paid in time)')
             locked.status = 'Cancelled'
             locked.payment_status = 'Expired'
             locked.save(update_fields=['status', 'payment_status'])
@@ -296,11 +300,7 @@ def expire_unpaid_online_orders():
 
 
 
-def release_stock(order):
-    """Put an order's items back on the shelf (call inside a transaction), recorded in the stock history."""
-    from .inventory import record
-    for oi in order.items.select_related('item'):
-        if oi.item_id:
-            InventoryItem.objects.filter(pk=oi.item_id).update(stock_quantity=F('stock_quantity') + oi.quantity)
-            oi.item.refresh_from_db(fields=['stock_quantity'])
-            record(oi.item, oi.quantity, 'released', note=f'Order #{order.id} {order.status.lower()}')
+def release_stock(order, why='cancelled', user=None):
+    """Give back what an order holds (call inside a transaction, before its status changes): inventory.release_order."""
+    from .inventory import release_order
+    release_order(order, why, user=user)

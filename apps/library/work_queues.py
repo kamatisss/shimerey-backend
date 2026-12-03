@@ -19,7 +19,7 @@ from django.db.models import Case, Count, F, IntegerField, Max, Q, Value, When
 from django.http import StreamingHttpResponse
 from django.utils import timezone
 
-from . import activity, notifications, paymongo
+from . import activity, inventory, notifications, paymongo
 from .models import Order, ServiceBooking
 
 PAGE_SIZE = 25
@@ -101,7 +101,10 @@ def change_order(pk, new_status, new_payment_status, is_office_admin, actor=None
         old_status, old_payment = order.status, order.payment_status
         if new_status and new_status != order.status:
             if new_status == 'Cancelled':
-                paymongo.release_stock(order)
+                paymongo.release_stock(order, 'cancelled' + (' after packing' if order.stock_state == 'packed' else ''),
+                                       user=actor)
+            elif new_status in ('Shipped', 'Out for Delivery', 'Delivered'):
+                inventory.pack_order(order, user=actor)   # packed: off the shelf now (no-op once packed)
             order.status = new_status
             if new_status == 'Delivered':
                 order.delivered_at = when or timezone.now()   # a delivery marked offline keeps its real time
@@ -248,15 +251,26 @@ SCHEDULE_MAX_DAYS = 42
 
 
 def booking_schedule(qs, start, end, crew):
-    """Light rows for the dispatch calendar: who is where on which day."""
+    """
+    Light rows for the dispatch calendar: who is where on which day. A job shows on every day of its span
+    (`date` → `end`, crew_schedule.span). `days` holds each crew member's days that aren't free:
+    {crew id: {YYYY-MM-DD: {state: off | busy | rest, …}}}.
+    """
+    from . import crew_schedule
     labels = dict(ServiceBooking.SERVICE_CHOICES)
-    rows = (qs.filter(scheduled_date__range=(start, end)).exclude(status='Cancelled')
-            .select_related('user').prefetch_related('assigned_crew').order_by('scheduled_date', 'id'))
+    crew = list(crew)
+    rows = sorted(crew_schedule.jobs_overlapping(
+        qs.exclude(status='Cancelled').select_related('user').prefetch_related('assigned_crew'), start, end),
+        key=lambda b: (b.scheduled_date, b.id))
+    grid = crew_schedule.days(crew, start, end)
     return {
         'from': start, 'to': end,
-        'crew': [{'id': u.id, 'name': f'{u.first_name} {u.last_name}'.strip() or u.username} for u in crew],
+        'capacity': crew_schedule.capacity(),   # productive hours a person gives in a day: a day is full at this
+        'crew': [{'id': u.id, 'name': f'{u.first_name} {u.last_name}'.strip() or u.username,
+                  'work_days': sorted(crew_schedule.work_days_of(u))} for u in crew],
+        'days': {str(cid): {d.isoformat(): cell for d, cell in cells.items()} for cid, cells in grid.items()},
         'bookings': [{
-            'id': b.id, 'date': b.scheduled_date, 'time': b.preferred_time, 'status': b.status,
+            'id': b.id, 'date': b.scheduled_date, 'end': crew_schedule.span(b)[1], 'time': b.preferred_time, 'status': b.status,
             'service_type': b.service_type, 'service_label': labels.get(b.service_type, b.service_type),
             'customer_name': f'{b.user.first_name} {b.user.last_name}'.strip() or b.user.username,
             'address': b.service_address, 'crew': [u.id for u in b.assigned_crew.all()],

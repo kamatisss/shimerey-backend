@@ -4,7 +4,7 @@ from django.contrib.auth.models import User
 from .work_queues import order_needs_refund, order_next_statuses
 from .portfolio import sanitize_image
 from .models import (
-    InventoryItem, GardenDesign, GardenImage, BlackoutDate, ServiceBooking,
+    InventoryItem, GardenDesign, GardenImage, BlackoutDate, BusinessProfile, ServiceBooking,
     Order, OrderItem, Attendance, ProjectMilestone, StaffAttendance, StockMovement,
     StaffProfile, Notification, ServiceReview, ProductReview,
     ProjectTracker, ProjectHistoryLog, ProjectProgressMedia,
@@ -147,19 +147,22 @@ class InventoryItemSerializer(serializers.ModelSerializer):
     # (ImageField would answer every wrong file with one generic "not an image or corrupted" message)
     thumbnail = serializers.FileField(required=False, allow_null=True)
     is_low_stock = serializers.BooleanField(read_only=True)
+    # What is physically there: for sale + held for orders not packed yet (InventoryItem.on_shelf)
+    on_shelf = serializers.IntegerField(read_only=True)
     # Populated by InventoryItemViewSet's annotated queryset (public product reviews)
     avg_rating = serializers.SerializerMethodField()
     review_count = serializers.SerializerMethodField()
 
     class Meta:
         model = InventoryItem
-        fields = ['id', 'name', 'category', 'description', 'stock_quantity',
+        fields = ['id', 'name', 'category', 'description', 'stock_quantity', 'reserved_quantity', 'on_shelf',
                   'unit_price', 'image_url', 'model_file', 'thumbnail', 'real_world_size', 'spacing_cm',
                   'is_active', 'reorder_level', 'is_low_stock', 'avg_rating', 'review_count',
                   'sunlight', 'water_need', 'is_invasive', 'is_groundcover', 'planting_height', 'mature_height',
                   'planting_spread', 'established_spread', 'mature_spread', 'years_to_mature', 'specimen_price', 'specimen_height',
                   'flower_color', 'foliage_color', 'plant_form', 'design_role', 'near_pool', 'feature_type']
-        read_only_fields = ['is_active']   # archive / restore have their own actions
+        # archive / restore have their own actions; held stock changes only with orders (inventory.py)
+        read_only_fields = ['is_active', 'reserved_quantity', 'on_shelf']
 
     def validate_spacing_cm(self, value):
         """Planting distance, centre to centre. Empty = the AI layout works it out from the height.
@@ -303,7 +306,8 @@ class StockMovementSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = StockMovement
-        fields = ['id', 'change', 'quantity_after', 'reason', 'reason_label', 'note', 'user_name', 'created_at']
+        fields = ['id', 'change', 'quantity_after', 'shelf_change', 'reserved_after', 'order', 'booking', 'units',
+                  'reason', 'reason_label', 'note', 'user_name', 'created_at']
 
     def get_user_name(self, obj):
         if not obj.user:
@@ -499,12 +503,30 @@ class ServiceBookingSerializer(serializers.ModelSerializer):
             'remaining_balance': float(t.remaining_balance),
             'amount_paid': float(t.total_price - t.remaining_balance),
             'estimated_end_date': t.estimated_end_date,
+            # Working days (duration.py): the customer sees the range; crew-hours stay with the office
+            'work_days': {'low': t.work_estimate['low'], 'high': t.work_estimate['high']} if t.work_estimate else None,
+            'end_date_source': t.end_date_source,
+            # The office also sees the crew-hours and crew size behind the days
+            **({'work_estimate': t.work_estimate} if self._is_staff() else {}),
+            # The downpayment worked out from the rate card (billing.py): shown to the customer before confirmation
+            'downpayment': self._billing(t)['downpayment'],
             # Open payment requests the customer can pay online at /pay/<token>
             'pending_payments': [
                 {'id': r.id, 'label': r.label, 'amount': float(r.amount), 'token': r.token}
                 for r in t.payment_requests.all() if r.status == 'PENDING'
             ],
         }
+
+    def _is_staff(self):
+        user = getattr(self.context.get('request'), 'user', None)
+        return bool(user and (user.is_staff or user.is_superuser))
+
+    def _billing(self, tracker):
+        from . import billing
+        from .models import PricingSettings
+        # One rate-card read per response, not one per booking in a list
+        ps = self.context.setdefault('_pricing_settings', PricingSettings.current())
+        return billing.summary(tracker, ps)
 
     def validate_design(self, design):
         """Customers attach only their own designs (any id used to be accepted)."""
@@ -614,6 +636,25 @@ class ServiceBookingSerializer(serializers.ModelSerializer):
     def validate_scheduled_date(self, value):
         if BlackoutDate.objects.filter(date=value).exists():
             raise serializers.ValidationError("The selected date is unavailable.")
+        # Editing other details of a booking keeps its date: a booking made earlier that is now close is fine
+        if self.instance is not None and value == self.instance.scheduled_date:
+            return value
+        from django.utils import timezone
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if user is not None and user.is_authenticated and (user.is_staff or user.is_superuser):
+            # Staff never book through the customers' rule (the office moves dates with Reschedule), only not the past
+            if value < timezone.localdate():
+                raise serializers.ValidationError('Pick today or a later date.')
+            return value
+        # Customers: the owner's minimum notice (Business profile), counted from today in Manila
+        profile = BusinessProfile.current()
+        earliest = profile.earliest_booking_date()
+        if value < earliest:
+            n = profile.min_lead_days
+            raise serializers.ValidationError(
+                f'The earliest date you can book is {earliest:%a, %b} {earliest.day}.'
+                + (f' We need {n} day{"" if n == 1 else "s"} to prepare.' if n else ''))
         return value
 
 class OrderItemSerializer(serializers.ModelSerializer):
@@ -655,10 +696,10 @@ class OrderSerializer(serializers.ModelSerializer):
         fields = ['id', 'customer_name', 'customer_email', 'customer_phone', 'customer_address',
                   'delivery_lat', 'delivery_lng', 'address_detail', 'crew_arrived_at',
                   'booking_date', 'total_price', 'payment_method', 'status', 'payment_status', 'created_at', 'items',
-                  'next_statuses', 'needs_refund',
+                  'next_statuses', 'needs_refund', 'stock_state',
                   'delivery_crew', 'delivery_crew_name', 'delivered_by_name', 'delivered_at']
         read_only_fields = ['delivery_crew', 'delivered_at', 'customer_address', 'delivery_lat', 'delivery_lng',
-                            'address_detail', 'crew_arrived_at']
+                            'address_detail', 'crew_arrived_at', 'stock_state']
 
     def get_next_statuses(self, obj):
         return order_next_statuses(obj)
@@ -1049,6 +1090,10 @@ class ProjectTrackerSerializer(serializers.ModelSerializer):
     status_display = serializers.CharField(source='get_status_display', read_only=True)
     history_logs = ProjectHistoryLogSerializer(many=True, read_only=True)
     progress_media = ProjectProgressMediaSerializer(many=True, read_only=True)
+    # Downpayment and requestable balance, computed (billing.py): the billing screen never asks for amounts
+    billing = serializers.SerializerMethodField()
+    # Working days (duration.py); crew-hours and crew size are the office's, not the customer's
+    work_estimate = serializers.SerializerMethodField()
 
     class Meta:
         model = ProjectTracker
@@ -1058,13 +1103,25 @@ class ProjectTrackerSerializer(serializers.ModelSerializer):
             'supervisor', 'supervisor_name',
             'estimated_end_date', 'total_price', 'remaining_balance',
             'created_at', 'updated_at',
-            'history_logs', 'progress_media',
+            'history_logs', 'progress_media', 'billing',
+            'work_estimate', 'end_date_source',
         ]
         read_only_fields = [
             'id', 'progress_percentage', 'created_at', 'updated_at',
             'status_display', 'booking_customer', 'booking_service',
-            'supervisor_name',
+            'supervisor_name', 'end_date_source',
         ]
+
+    def get_billing(self, obj):
+        from . import billing
+        return billing.summary(obj)
+
+    def get_work_estimate(self, obj):
+        est = obj.work_estimate
+        user = getattr(self.context.get('request'), 'user', None)
+        if not est or (user and (user.is_staff or user.is_superuser)):
+            return est
+        return {'low': est.get('low'), 'high': est.get('high')}
 
     def validate(self, attrs):
         total = attrs.get('total_price', getattr(self.instance, 'total_price', 0))
