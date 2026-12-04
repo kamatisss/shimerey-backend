@@ -368,16 +368,23 @@ def delivery_problem(order, crew_user, reason, note=''):
 STAFF_SCHEDULE = '/staff-dashboard?tab=bookings&view=week'
 
 
-def crew_time_off(entry, declined_jobs=()):
-    """A crew member marked days off themselves. Urgent (push) when it starts soon or took them off jobs."""
-    from .crew_schedule import off_label
+def crew_time_off(entry, declined_jobs=(), heads_up=()):
+    """
+    A crew member marked days off themselves. Urgent (push) when it starts soon or took them off jobs.
+    heads_up: jobs a half day off didn't decline (any time, or several days) but that the office should look at.
+    """
+    from .crew_schedule import PART_WORDS, off_label
     who = _name(entry.crew)
     jobs = f' They declined {len(declined_jobs)} job{"s" if len(declined_jobs) > 1 else ""} on those days: '         + ', '.join(f'#{b.id}' for b in declined_jobs) + '. Assign someone else.' if declined_jobs else ''
+    if heads_up:
+        other = 'afternoon' if entry.part == 'am' else 'morning'
+        jobs += (f' Still on {", ".join(f"#{b.id}" for b in heads_up)} that day: set {"it" if len(heads_up) == 1 else "them"} '
+                 f'for the {other}, or reassign.') if entry.part in PART_WORDS else ''
     soon = (entry.start - timezone.localdate()).days <= 2
     notify(office_users(), 'crew_time_off',
            f'{who} can’t work: {off_label(entry)}' + (f' ({entry.note})' if entry.note else '') + '.' + jobs,
            link=lambda u: _office_link(u, STAFF_SCHEDULE),
-           alert=f'{who}: {off_label(entry)}' if soon or declined_jobs else None)
+           alert=f'{who}: {off_label(entry)}' if soon or declined_jobs or heads_up else None)
 
 
 def time_off_set_by_office(entry, removed_jobs=()):

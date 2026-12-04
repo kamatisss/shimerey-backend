@@ -478,6 +478,9 @@ class CrewTimeOff(models.Model):
     start = models.DateField()
     end = models.DateField()   # inclusive
     kind = models.CharField(max_length=10, choices=KIND_CHOICES, default='day_off')
+    # A half day (one date only): the morning visits (8AM–12PM) or the afternoon ones (1PM–5PM). Blank = whole days.
+    PART_CHOICES = [('', 'Whole day'), ('am', 'Morning'), ('pm', 'Afternoon')]
+    part = models.CharField(max_length=2, choices=PART_CHOICES, blank=True, default='')
     note = models.CharField(max_length=200, blank=True, default='')   # seen by the office and the crew member
     created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='+')
     created_at = models.DateTimeField(auto_now_add=True)

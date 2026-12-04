@@ -893,6 +893,101 @@ class CrewSchedulingTests(APITestCase):
         self.assertEqual((r.status_code, r.data['warnings']), (200, ['Ben: Rest day']))
 
 
+    # ── Half days (CrewTimeOff.part): the morning visits or the afternoon ones ──
+
+    def _at(self, day, time, crew=(), end=None):
+        b = self._booking(day, crew, end=end)
+        b.preferred_time = time
+        b.save(update_fields=['preferred_time'])
+        return b
+
+    def _options(self, booking):
+        self._as(self.office)
+        return {r['id']: r for r in self.client.get(f'/api/bookings/{booking.id}/crew-options/').data['crew']}
+
+    def test_a_job_has_a_half_from_its_time(self):
+        from apps.library.crew_schedule import booking_part
+        from apps.library.models import ServiceBooking
+        for time, part in [('morning', 'am'), ('afternoon', 'pm'), ('anytime', ''), ('', ''),
+                           ('8:00 AM - 10:00 AM', 'am'), ('10:00 AM - 12:00 PM', 'am'), ('1:00 PM - 3:00 PM', 'pm'),
+                           ('12:00 PM', 'pm'), ('after lunch', '')]:
+            self.assertEqual(booking_part(ServiceBooking(preferred_time=time)), part, time)
+
+    def test_a_half_day_is_one_date_and_the_two_halves_can_both_be_off(self):
+        r = self._off(self.ben, self._day(1), self._day(2), part='am')
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('one date', r.data['error'])
+        self.assertEqual(self._off(self.ben, self._day(1), part='noon').status_code, 400)
+        r = self._off(self.ben, self._day(1), part='am', kind='other', note='Clinic')
+        self.assertEqual((r.status_code, r.data['part'], r.data['part_label']), (201, 'am', 'Morning'))
+        self.assertEqual(r.data['label'], f'Unavailable {self._day(1):%a %b} {self._day(1).day} (morning)')
+        self.assertEqual(self._off(self.ben, self._day(1), part='am').status_code, 400)      # the same half again
+        self.assertEqual(self._off(self.ben, self._day(1)).status_code, 400)                 # the whole day over it
+        self.assertEqual(self._off(self.ben, self._day(1), part='pm').status_code, 201)      # the other half
+        self._as(self.office)
+        cell = self.client.get('/api/bookings/schedule/', {'from': str(self._day(1)), 'to': str(self._day(1))}
+                               ).data['days'][str(self.ben.id)][str(self._day(1))]
+        self.assertEqual((cell['state'], cell['part']), ('off', ''))                        # both halves: the whole day
+        self.assertIn('(morning)', cell['label'])
+        self.assertIn('(afternoon)', cell['label'])
+        self.assertEqual(self._off(self.ana, self._day(2), part='am').status_code, 201)
+        self.assertEqual(self._off(self.ana, self._day(2), self._day(3)).status_code, 400)   # a whole day over a half
+
+    def test_a_half_day_declines_only_that_halfs_jobs(self):
+        from apps.library.models import JobDecline
+        afternoon = self._at(self._day(1), 'afternoon', [self.ana])
+        morning = self._at(self._day(1), '8:00 AM - 10:00 AM', [self.ana])
+        r = self._off(self.ana, self._day(1), part='am', kind='sick')
+        self.assertEqual((r.status_code, [c['id'] for c in r.data['conflicts']]), (409, [morning.id]))
+        self.assertIn('that morning', r.data['error'])
+        r = self._off(self.ana, self._day(1), part='am', kind='sick', confirm_decline=True)
+        self.assertEqual((r.status_code, r.data['declined'], r.data['heads_up']), (201, [morning.id], []))
+        self.assertTrue(afternoon.assigned_crew.filter(pk=self.ana.pk).exists())
+        self.assertEqual(list(JobDecline.objects.values_list('booking_id', flat=True)), [morning.id])
+
+    def test_an_any_time_job_on_a_half_day_is_a_heads_up_not_a_decline(self):
+        # self.job is Wednesday, any time, with Ana on it
+        r = self._off(self.ana, self.wed, part='pm')
+        self.assertEqual((r.status_code, r.data['declined'], [j['id'] for j in r.data['heads_up']]), (201, [], [self.job.id]))
+        self.assertTrue(self.job.assigned_crew.filter(pk=self.ana.pk).exists())
+        [note] = self._notes(self.office, 'crew_time_off')
+        self.assertIn(f'Still on #{self.job.id} that day: set it for the morning', note.message)
+        # The office sees why she is only a warning on it, and which half to book
+        ana = self._options(self.job)[self.ana.id]
+        self.assertEqual((ana['state'], ana['group']), ('part', 'warn'))
+        self.assertEqual(ana['reason'], f'Afternoon off {self.wed:%a %b} {self.wed.day}: book this visit for the morning')
+
+    def test_assigning_on_a_half_day_blocks_only_that_half(self):
+        self.assertEqual(self._off(self.ben, self.wed, part='am').status_code, 201)
+        morning = self._at(self.wed, 'morning')
+        afternoon = self._at(self.wed, '1:00 PM - 3:00 PM')
+        longer = self._at(self._day(-1), 'morning', end=self._day(1))                  # Tue–Thu
+        self.assertEqual(self._options(morning)[self.ben.id]['state'], 'off')
+        r = self.client.post(f'/api/bookings/{morning.id}/assign_crew/', {'crew_ids': [self.ben.id]}, format='json')
+        self.assertEqual((r.status_code, r.data['unavailable'][0]['id']), (409, self.ben.id))
+        ben = self._options(afternoon)[self.ben.id]
+        self.assertEqual((ben['state'], ben['reason']),
+                         ('part', f'Morning off {self.wed:%a %b} {self.wed.day}: this visit is in the afternoon'))
+        r = self.client.post(f'/api/bookings/{afternoon.id}/assign_crew/', {'crew_ids': [self.ben.id]}, format='json')
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(len(r.data['warnings']), 1)
+        self.assertIn('this visit is in the afternoon', r.data['warnings'][0])
+        # Several days: a warning, and the afternoon job he now has that Wednesday is counted too
+        self.assertEqual(self._options(longer)[self.ben.id]['reason'],
+                         f'Morning off {self.wed:%a %b} {self.wed.day}: they miss part of this job; also 1 other job')
+
+    def test_moving_a_job_into_their_half_day_off_says_so(self):
+        job = self._at(self.wed, 'morning', [self.ben])
+        self.assertEqual(self._off(self.ben, self.wed, part='pm').status_code, 201)
+        self._as(self.office)
+        r = self.client.post(f'/api/bookings/{job.id}/reschedule/',
+                             {'scheduled_date': str(self.wed), 'preferred_time': 'afternoon', 'reason': 'Customer asked'},
+                             format='json')
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual([c['id'] for c in r.data['crew_unavailable']], [self.ben.id])
+        self.assertIn('(afternoon)', r.data['crew_unavailable'][0]['reason'])
+
+
 class CrewCapacityTests(APITestCase):
     """Scheduling phase S2: a job's crew-hours are split across its crew and its working days; a person's day is
     full at the rate card's productive hours (6.5 by default), and assigning more says by how much (crew_schedule.py)."""
@@ -974,3 +1069,15 @@ class CrewCapacityTests(APITestCase):
         self._job(self.wed, [self.ana])
         cell = self._schedule(self.wed, self.wed)['days'][str(self.ana.id)][str(self.wed)]
         self.assertEqual((cell['state'], cell['hours']), ('busy', 0.0))
+
+    def test_a_half_day_off_gives_half_the_hours(self):
+        from apps.library.models import CrewTimeOff
+        CrewTimeOff.objects.create(crew=self.ana, start=self.wed, end=self.wed, part='pm', created_by=self.ana)
+        new = self._job(self.wed, [], design_hours=4)                                # 4 crew-hours, any time
+        opts = {r['id']: r for r in self.client.get(f'/api/bookings/{new.id}/crew-options/').data['crew']}
+        self.assertEqual(opts[self.ana.id]['state'], 'full')
+        self.assertEqual(opts[self.ana.id]['reason'],
+                         f'Would be 4.0 h of 3.25 h: Day off {self.wed:%a %b} {self.wed.day} (afternoon)')
+        small = self._job(self.wed, [], design_hours=3)
+        opts = {r['id']: r for r in self.client.get(f'/api/bookings/{small.id}/crew-options/').data['crew']}
+        self.assertEqual(opts[self.ana.id]['state'], 'part')

@@ -5,6 +5,9 @@ used by the dispatch calendar, the crew picker, assign_crew, the Reschedule chec
 A crew member's day is exactly one of:
   off       a CrewTimeOff covers it (leave, sick, day off, training)   → assigning is refused without a reason
   declined  they declined this job                                     → refused without a reason
+  part      a half day off (morning or afternoon) on one of the job's days, and the job isn't fixed in that
+            half: an any-time or multi-day job, or one in the other half → allowed, with a warning.
+            A job fixed in the half they're off (a morning visit on a morning off) is "off", as above.
   full      their jobs that day take all their productive hours         → allowed, with a stronger warning (S2)
   busy      open jobs of theirs cover it                               → allowed, with a warning
   rest      not one of their work days (StaffProfile.work_days)        → allowed, with a warning
@@ -17,10 +20,14 @@ split evenly across its assigned crew and its working days (Sundays and days blo
 A person's day is "full" once those hours reach the rate card's productive hours a day; assigning more on a day
 says by how much it would go over. A job without an estimate still makes the day busy, with no hours.
 
+A half day off (CrewTimeOff.part) is one date. A job's half comes from its preferred time (booking_part): morning
+or afternoon, or none for any time. On a half day off they give half their productive hours.
+
 Time off has no approval step: crew mark their own days, the office marks anyone's and may cancel an entry
 with a reason. Declining takes the crew member off the job; a job left with no crew is back in "Needs crew".
 """
 import datetime
+import re
 
 from django.core.exceptions import ObjectDoesNotExist
 from django.utils import timezone
@@ -36,7 +43,8 @@ OFFICE_MAX_DAYS = 90
 LATE_DECLINE_DAYS = 1         # declining a visit today or tomorrow is "late": the office is alerted by push too
 WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
 UNAVAILABLE = ('off', 'declined')
-WARN = ('full', 'busy', 'rest')
+WARN = ('full', 'part', 'busy', 'rest')
+PART_WORDS = {'am': 'morning', 'pm': 'afternoon'}
 
 
 class ScheduleError(ValueError):
@@ -105,8 +113,34 @@ OFF_WORDS = {'leave': 'On leave', 'sick': 'Sick', 'day_off': 'Day off', 'trainin
 
 
 def off_label(entry):
-    """'Sick Dec 9–10'"""
-    return f'{OFF_WORDS.get(entry.kind, "Unavailable")} {fmt_range(entry.start, entry.end)}'
+    """'Sick Dec 9–10' · 'Day off Tue Dec 9 (morning)'"""
+    half = f' ({PART_WORDS[entry.part]})' if entry.part in PART_WORDS else ''
+    return f'{OFF_WORDS.get(entry.kind, "Unavailable")} {fmt_range(entry.start, entry.end)}{half}'
+
+
+def booking_part(booking):
+    """
+    'am' / 'pm' for a visit fixed in the morning or the afternoon, '' for any time. Besides the choices
+    (anytime / morning / afternoon) older bookings hold slots like '1:00 PM - 3:00 PM': read by their start.
+    """
+    t = str(getattr(booking, 'preferred_time', '') or '').strip().lower()
+    if t in ('morning', 'afternoon'):
+        return 'am' if t == 'morning' else 'pm'
+    m = re.match(r'(\d{1,2})(?::\d{2})?\s*([ap])\.?m', t)
+    if not m:
+        return ''
+    hour = int(m.group(1)) % 12 + (12 if m.group(2) == 'p' else 0)
+    return 'am' if hour < 12 else 'pm'
+
+
+def single_day(booking):
+    a, b = span(booking)
+    return a is not None and a == b
+
+
+def half_blocks(part, booking):
+    """A half day off rules this job out: it is one day, fixed in that same half."""
+    return bool(part) and single_day(booking) and booking_part(booking) == part
 
 
 def capacity(ps=None):
@@ -144,7 +178,8 @@ def job_load(job, blocked, crew_count=None):
 def days(crew, start, end, exclude=None):
     """
     {crew id: {date: {state, …}}} for the range, free days left out.
-      off: kind, label, time_off id, jobs · busy / full: jobs (ids), hours · rest: nothing more
+      off: kind, label, part ('' whole day · 'am' · 'pm'), time_off id, jobs · busy / full: jobs (ids), hours
+      rest: nothing more
     `exclude` is a booking not to count (the one being assigned or moved).
     """
     crew = list(crew)
@@ -179,7 +214,13 @@ def days(crew, start, end, exclude=None):
     for entry in time_off_for(ids, start, end):
         for d in days_between(max(entry.start, start), min(entry.end, end)):
             before = out[entry.crew_id].get(d, {})
-            out[entry.crew_id][d] = {'state': 'off', 'kind': entry.kind, 'label': off_label(entry),
+            if entry.part and before.get('state') == 'off':
+                if not before.get('part'):
+                    continue   # already off the whole day
+                # the morning and the afternoon both off: the whole day
+                before.update(part='', label=f"{before['label']}; {off_label(entry)}")
+                continue
+            out[entry.crew_id][d] = {'state': 'off', 'kind': entry.kind, 'label': off_label(entry), 'part': entry.part,
                                      'time_off': entry.id, 'jobs': before.get('jobs', []), 'hours': before.get('hours', 0.0)}
     return out
 
@@ -187,13 +228,14 @@ def days(crew, start, end, exclude=None):
 def for_booking(booking, crew):
     """
     Each crew member's standing for this booking across its whole span:
-      {id, name, state (worst of off / declined / busy / rest / free), reason, off: [labels], busy: [{date, jobs}],
-       rest: [dates], declined: {reason, note, at} | None, assigned}
+      {id, name, state (worst of off / declined / full / part / busy / rest / free), reason, off: [labels],
+       part: [labels of half days off that don't rule this job out], busy: [{date, jobs}], rest: [dates],
+       declined: {reason, note, at} | None, assigned}
     """
     crew = list(crew)
     start, end = span(booking)
     if start is None:
-        return [{'id': u.id, 'name': name_of(u), 'state': 'free', 'reason': '', 'off': [], 'busy': [], 'rest': [],
+        return [{'id': u.id, 'name': name_of(u), 'state': 'free', 'reason': '', 'off': [], 'part': [], 'busy': [], 'rest': [],
                  'declined': None, 'assigned': False} for u in crew]
     grid = days(crew, start, end, exclude=booking)
     cap = capacity()
@@ -207,12 +249,23 @@ def for_booking(booking, crew):
     rows = []
     for u in crew:
         cells = grid[u.id]
-        off = sorted({c['label'] for c in cells.values() if c['state'] == 'off'})
+        # A half day off rules the job out only when the job is that one day, in that half (half_blocks)
+        off = sorted({c['label'] for c in cells.values()
+                      if c['state'] == 'off' and (not c.get('part') or half_blocks(c['part'], booking))})
+        halves = {d: c for d, c in cells.items() if c['state'] == 'off' and c.get('part') and not half_blocks(c['part'], booking)}
+        part = sorted({c['label'] for c in halves.values()})
         busy = [{'date': d, 'jobs': c['jobs'], 'hours': c.get('hours', 0.0)} for d, c in sorted(cells.items())
-                if c['state'] in ('busy', 'full')]
+                if c['state'] in ('busy', 'full') or (d in halves and c.get('jobs'))]
         mine = (est['crew_hours'] / len(on_it | {u.id}) / len(work)) if est and est.get('crew_hours') else 0.0
-        # The worst day if they take this job: their other jobs' hours plus their share of this one
-        over = max(((b['hours'] + mine, b['date']) for b in busy if b['hours'] and b['date'] in work), default=(0.0, None))
+        day_cap = lambda d: cap / 2 if d in halves else cap   # noqa: E731  half a day off, half the hours
+        # The worst day if they take this job: their other jobs' hours plus their share of this one, against what
+        # that day gives (days with booked hours, and half days off even with nothing else on them)
+        load = {b['date']: b['hours'] for b in busy if b['hours']}
+        over = max(((load.get(d, 0.0) + mine, d) for d in (set(load) | set(halves)) & work),
+                   key=lambda x: x[0] / day_cap(x[1]), default=(0.0, None))
+        too_much = bool(mine and over[1] and over[0] > day_cap(over[1]) + 0.05)
+        would = (f'Would be {over[0]:.1f} h of {day_cap(over[1]):g} h' + ('' if start == end else f' on {fmt_day(over[1])}')
+                 if too_much else '')
         rest = [d for d, c in sorted(cells.items()) if c['state'] == 'rest']
         dec = declines.get(u.id)
         if off:
@@ -226,22 +279,42 @@ def for_booking(booking, crew):
                       + ('that day' if start == end else f'on {len(busy)} of the {len(days_between(start, end))} days')
                       + (f' ({booked:g} h)' if booked else ''))
             state = 'busy'
-            if mine and over[0] > cap + 0.05:
+            if too_much:
                 state = 'full'
-                reason = (f'Would be {over[0]:.1f} h of {cap:g} h' + ('' if start == end else f' on {fmt_day(over[1])}')
-                          + f': {n} other job{"s" if n > 1 else ""}')
+                reason = (f'{would}: {n} other job{"s" if n > 1 else ""}'
+                          + (f'; {halves[over[1]]["label"]}' if over[1] in halves else ''))
+            elif part:
+                state = 'part'
+                reason = f'{_half_words(halves, booking)}; also {n} other job{"s" if n > 1 else ""}'
             elif booked >= cap - 0.05:
                 state = 'full'
                 reason = f'Fully booked ({booked:g} h of {cap:g} h)' + ('' if start == end else f' on {fmt_day(over[1] or busy[0]["date"])}')
+        elif part:
+            state, reason = ('full', f'{would}: {halves[over[1]]["label"]}') if too_much else ('part', _half_words(halves, booking))
         elif rest:
             state = 'rest'
             reason = 'Rest day' if len(rest) == 1 and start == end else f'Rest day: {", ".join(fmt_day(d) for d in rest)}'
         else:
             state, reason = 'free', 'Free' if start == end else 'Free every day of the job'
-        rows.append({'id': u.id, 'name': name_of(u), 'state': state, 'reason': reason, 'off': off, 'busy': busy,
+        rows.append({'id': u.id, 'name': name_of(u), 'state': state, 'reason': reason, 'off': off, 'part': part, 'busy': busy,
                      'rest': rest, 'assigned': u.id in assigned,
                      'declined': {'reason': dec.get_reason_display(), 'note': dec.note, 'at': dec.created_at} if dec else None})
     return rows
+
+
+def _half_words(halves, booking):
+    """Why a half day off is only a warning for this job: 'Morning off Tue Dec 9: this visit is in the afternoon'."""
+    d = min(halves)
+    c = halves[d]
+    off = f'{PART_WORDS[c["part"]].capitalize()} off {fmt_day(d)}'
+    if len(halves) > 1:
+        off += f' and {len(halves) - 1} more half day{"s" if len(halves) > 2 else ""}'
+    mine = booking_part(booking)
+    if not single_day(booking):
+        return f'{off}: they miss part of this job'
+    if mine:
+        return f'{off}: this visit is in the {PART_WORDS[mine]}'
+    return f'{off}: book this visit for the {"afternoon" if c["part"] == "am" else "morning"}'
 
 
 def decline_words(dec):
@@ -256,11 +329,13 @@ def active_crew():
 
 # ── Time off ──
 
-def check_time_off(crew, start, end, by_office, today=None):
+def check_time_off(crew, start, end, by_office, today=None, part=''):
     """Raise ScheduleError when this entry breaks the rules."""
     today = today or timezone.localdate()
     if end < start:
         raise ScheduleError('The last day can’t be before the first day.')
+    if part and end != start:
+        raise ScheduleError('A half day is one date. Pick the same first and last day, or the whole day.')
     if start < today:
         raise ScheduleError('Pick today or a later date.')
     ahead, longest = (OFFICE_AHEAD_DAYS, OFFICE_MAX_DAYS) if by_office else (CREW_AHEAD_DAYS, CREW_MAX_DAYS)
@@ -268,15 +343,27 @@ def check_time_off(crew, start, end, by_office, today=None):
         raise ScheduleError(f'You can mark days up to {ahead} days ahead.')
     if (end - start).days + 1 > longest:
         raise ScheduleError(f'One entry can cover at most {longest} days. Add another for the rest.')
-    clash = CrewTimeOff.objects.filter(crew=crew, cancelled_at__isnull=True, start__lte=end, end__gte=start).first()
+    clashes = CrewTimeOff.objects.filter(crew=crew, cancelled_at__isnull=True, start__lte=end, end__gte=start)
+    # The morning and the afternoon of one day can be two entries; anything else overlapping is a repeat
+    clash = next((c for c in clashes if not part or not c.part or c.part == part), None)
     if clash:
         raise ScheduleError(f'{"They are" if by_office else "You are"} already marked off: {off_label(clash)}.')
 
 
-def clashing_jobs(crew, start, end):
-    """Their open jobs on any of these days."""
+def clashing_jobs(crew, start, end, part=''):
+    """
+    (clashes, heads_up): their open jobs on any of these days. For a half day, only a one-day job in that half
+    clashes (it is declined or taken off); an any-time or multi-day job that day is a heads-up for the office
+    (set the time, or reassign), never declined; a visit in the other half is fine.
+    """
     qs = ServiceBooking.objects.filter(assigned_crew=crew, status__in=OPEN_JOB).select_related('user')
-    return sorted(jobs_overlapping(qs, start, end), key=lambda b: (b.scheduled_date, b.id))
+    jobs = sorted(jobs_overlapping(qs, start, end), key=lambda b: (b.scheduled_date, b.id))
+    if not part:
+        return jobs, []
+    clashes = [b for b in jobs if half_blocks(part, b)]
+    # a one-day job with a fixed half that doesn't clash is in the other half: nothing to say
+    heads_up = [b for b in jobs if b not in clashes and not (single_day(b) and booking_part(b))]
+    return clashes, heads_up
 
 
 def job_row(b):

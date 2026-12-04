@@ -2,8 +2,10 @@
 Crew availability API (capstone panel revision 8; rules in crew_schedule.py).
 
   GET  /api/crew-time-off/?crew=&from=&to=&cancelled=1   crew: their own · office: everyone's (filters optional)
-  POST /api/crew-time-off/  {start, end, kind, note, crew?, confirm_decline?, remove_from_jobs?}
+  POST /api/crew-time-off/  {start, end, kind, part?, note, crew?, confirm_decline?, remove_from_jobs?}
          crew mark their own days, the office anyone's (crew = id). No approval step.
+         part 'am' / 'pm' = a half day (start = end): only that half's one-day jobs clash; their any-time and
+         multi-day jobs that day come back as heads_up (the office is told, nothing is declined).
          Open jobs on those days → 409 {conflicts} first. Crew then send confirm_decline: true (they decline those
          jobs); the office sends remove_from_jobs: true (take them off) or false (keep them on, e.g. a half day).
   POST /api/crew-time-off/:id/cancel/  {reason}   crew: their own · office: anyone's, with a reason they are told
@@ -42,6 +44,7 @@ def time_off_data(entry):
     return {
         'id': entry.id, 'crew': entry.crew_id, 'crew_name': _name(entry.crew),
         'start': entry.start, 'end': entry.end, 'kind': entry.kind, 'kind_label': entry.get_kind_display(),
+        'part': entry.part, 'part_label': entry.get_part_display(),
         'label': crew_schedule.off_label(entry), 'note': entry.note,
         'by_office': entry.created_by_id not in (None, entry.crew_id), 'created_by_name': _name(entry.created_by),
         'created_at': entry.created_at,
@@ -100,6 +103,9 @@ class CrewTimeOffViewSet(viewsets.ViewSet):
         kind = str(data.get('kind') or '')
         if kind not in dict(CrewTimeOff.KIND_CHOICES):
             return Response({'kind': 'Pick why: leave, sick, day off, training or other.'}, status=status.HTTP_400_BAD_REQUEST)
+        part = str(data.get('part') or '')
+        if part not in dict(CrewTimeOff.PART_CHOICES):
+            return Response({'part': 'Pick the whole day, the morning or the afternoon.'}, status=status.HTTP_400_BAD_REQUEST)
         note = _words(data.get('note'), 200)
         if kind == 'other' and not note:
             return Response({'note': 'Add a short note for "other".'}, status=status.HTTP_400_BAD_REQUEST)
@@ -108,23 +114,24 @@ class CrewTimeOffViewSet(viewsets.ViewSet):
             # One person's entries at a time, so two taps can't add the same days twice
             StaffProfile.objects.select_for_update().filter(user=crew).first()
             try:
-                crew_schedule.check_time_off(crew, start, end, by_office)
+                crew_schedule.check_time_off(crew, start, end, by_office, part=part)
             except crew_schedule.ScheduleError as e:
                 return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
-            jobs = crew_schedule.clashing_jobs(crew, start, end)
+            jobs, heads_up = crew_schedule.clashing_jobs(crew, start, end, part)
             conflicts = [crew_schedule.job_row(b) for b in jobs]
             decline = remove = False
+            when = f'that {crew_schedule.PART_WORDS[part]}' if part else 'on those days'
             if jobs:
                 n = f'{len(jobs)} job{"s" if len(jobs) > 1 else ""}'
                 if by_office:
                     choice = data.get('remove_from_jobs')
                     if choice not in (True, False):
-                        return Response({'error': f'{_name(crew)} has {n} on those days. Take them off, or keep them on?',
+                        return Response({'error': f'{_name(crew)} has {n} {when}. Take them off, or keep them on?',
                                          'conflicts': conflicts}, status=status.HTTP_409_CONFLICT)
                     remove = choice
                 else:
                     if data.get('confirm_decline') is not True:
-                        return Response({'error': f'You have {n} on those days. Saving declines them, so the office '
+                        return Response({'error': f'You have {n} {when}. Saving declines them, so the office '
                                                   'can send someone else.', 'conflicts': conflicts},
                                         status=status.HTTP_409_CONFLICT)
                     blocked = [b for b in jobs if crew_schedule.decline_error(b, crew)]
@@ -133,7 +140,8 @@ class CrewTimeOffViewSet(viewsets.ViewSet):
                                         status=status.HTTP_400_BAD_REQUEST)
                     decline = True
 
-            entry = CrewTimeOff.objects.create(crew=crew, start=start, end=end, kind=kind, note=note, created_by=request.user)
+            entry = CrewTimeOff.objects.create(crew=crew, start=start, end=end, kind=kind, part=part, note=note,
+                                               created_by=request.user)
             declined, removed = [], []
             if decline:
                 for b in jobs:
@@ -149,15 +157,17 @@ class CrewTimeOffViewSet(viewsets.ViewSet):
                             f'{_name(crew)} marked unavailable ({who}): {crew_schedule.off_label(entry)}'
                             + (f'; declined {", ".join(f"#{b.id}" for b in declined)}' if declined else '')
                             + (f'; taken off {", ".join(f"#{b.id}" for b in removed)}' if removed else '')
-                            + (f'; kept on {", ".join(f"#{b.id}" for b in jobs)}' if jobs and by_office and not remove else ''),
+                            + (f'; kept on {", ".join(f"#{b.id}" for b in jobs)}' if jobs and by_office and not remove else '')
+                            + (f'; still on {", ".join(f"#{b.id}" for b in heads_up)} that day' if heads_up else ''),
                             link=notifications.STAFF_SCHEDULE, crew=crew.id, time_off=entry.id,
                             declined=[b.id for b in declined], removed=[b.id for b in removed])
             if by_office:
                 notifications.time_off_set_by_office(entry, removed)
             else:
-                notifications.crew_time_off(entry, declined)
+                notifications.crew_time_off(entry, declined, heads_up)
         return Response({**time_off_data(entry), 'declined': [b.id for b in declined], 'removed': [b.id for b in removed],
-                         'kept': [b.id for b in jobs] if jobs and by_office and not remove else []},
+                         'kept': [b.id for b in jobs] if jobs and by_office and not remove else [],
+                         'heads_up': [crew_schedule.job_row(b) for b in heads_up]},
                         status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=['post'])
