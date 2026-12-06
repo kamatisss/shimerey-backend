@@ -81,3 +81,7 @@ class HealthBehindHttpsRedirectTests(TestCase):
         src = open('config/settings/prod.py', encoding='utf-8').read()
         self.assertIn("SECURE_REDIRECT_EXEMPT = [r'^health/?$']", src)
         self.assertTrue(re.match(r'^health/?$', 'health') and re.match(r'^health/?$', 'health/'))
+
+    def test_api_role_revoke_is_postgres_only(self):
+        from apps.library.db_security import revoke_api_role_privileges
+        self.assertEqual(revoke_api_role_privileges(), [])
