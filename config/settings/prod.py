@@ -12,7 +12,8 @@ from .base import *  # noqa: F401,F403
 
 
 def _list(name, default=''):
-    return [v.strip() for v in os.environ.get(name, default).split(',') if v.strip()]
+    # An empty value counts as unset: CORS_ALLOWED_ORIGINS= in a dashboard must not block the real site
+    return [v.strip() for v in (os.environ.get(name) or default).split(',') if v.strip()]
 
 
 DEBUG = os.environ.get('DJANGO_DEBUG', '').lower() in ('1', 'true', 'yes')
@@ -31,10 +32,23 @@ CORS_ALLOW_ALL_ORIGINS = False
 CORS_ALLOWED_ORIGINS = [clean_origin(o) for o in _list('CORS_ALLOWED_ORIGINS', FRONTEND_URL)]
 CSRF_TRUSTED_ORIGINS = CORS_ALLOWED_ORIGINS + [f'https://{h}' for h in ALLOWED_HOSTS]
 
+# Vercel preview deployments get a new address per deploy, so they are matched by pattern, e.g.
+#   CORS_ALLOWED_ORIGIN_REGEXES=^https://shimereyslandscaping-[a-z0-9-]+-yourteam\.vercel\.app$
+# Several patterns: separate them with spaces. Each must be anchored (^https://… …$) and may not use
+# ".*": a loose pattern such as vercel\.app would let ANY site on Vercel call this API.
+CORS_ALLOWED_ORIGIN_REGEXES = os.environ.get('CORS_ALLOWED_ORIGIN_REGEXES', '').split()
+for _pattern in CORS_ALLOWED_ORIGIN_REGEXES:
+    if not (_pattern.startswith('^https://') and _pattern.endswith('$')) or '.*' in _pattern:
+        raise ImproperlyConfigured(f'CORS_ALLOWED_ORIGIN_REGEXES: {_pattern!r} must look like '
+                                   r'^https://<project>-[a-z0-9-]+-<team>\.vercel\.app$ (anchored, no ".*").')
+
 # HTTPS: the host terminates TLS in front of Django
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 # Prefer the host's own "Force HTTPS" switch; set SECURE_SSL_REDIRECT=true only where the proxy sends X-Forwarded-Proto
 SECURE_SSL_REDIRECT = os.environ.get('SECURE_SSL_REDIRECT', 'false').lower() in ('1', 'true', 'yes')
+# Render's health check calls /health over plain HTTP inside its network: answer it, don't redirect it
+# (a redirect would count as healthy without ever checking the database)
+SECURE_REDIRECT_EXEMPT = [r'^health/?$']
 SESSION_COOKIE_SECURE = True
 CSRF_COOKIE_SECURE = True
 SECURE_HSTS_SECONDS = int(os.environ.get('SECURE_HSTS_SECONDS', '3600'))  # raise to 31536000 once all is well
@@ -51,10 +65,10 @@ STATIC_ROOT = BASE_DIR / 'staticfiles'
 MIDDLEWARE.insert(MIDDLEWARE.index('django.middleware.security.SecurityMiddleware') + 1,
                   'whitenoise.middleware.WhiteNoiseMiddleware')
 
-# Database: DATABASE_URL (Postgres on Neon, see DEPLOY.md). Without it, the SQLite file next to the code.
+# Database: DATABASE_URL (Supabase Postgres, session pooler; see database_from_url in base.py and
+# DEPLOY.md). Without it, the SQLite file next to the code.
 if os.environ.get('DATABASE_URL'):
-    import dj_database_url
-    DATABASES = {'default': dj_database_url.config(conn_max_age=60, conn_health_checks=True, ssl_require=True)}
+    DATABASES = {'default': database_from_url(os.environ['DATABASE_URL'])}
 else:
     DATABASES = {
         'default': {

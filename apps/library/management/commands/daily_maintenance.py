@@ -27,7 +27,7 @@ class Command(BaseCommand):
         from apps.library.models import IdempotentRequest
 
         def backup():
-            # Postgres (Render + Neon): Neon keeps the backups and point-in-time restore; nothing to do here
+            # Postgres (Supabase): the database host keeps its own backups; take a dumpdata before risky changes
             if connection.vendor != 'sqlite':
                 return f'skipped ({connection.vendor}: the database host keeps the backups)'
             return f'{backup_database().name} written'

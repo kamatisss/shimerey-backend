@@ -21,6 +21,7 @@ from django.conf.urls.static import static
 from django.http import JsonResponse
 from apps.library.signout import SessionTokenRefreshView
 from apps.library.views_api import CustomTokenObtainPairView
+from config.health import health
 
 def api_root(request):
     return JsonResponse({
@@ -36,6 +37,8 @@ def api_root(request):
 
 urlpatterns = [
     path('', api_root, name='api-root'),
+    path('health', health, name='health'),   # Render's health check: server + database
+    path('health/', health),
     path('admin/', admin.site.urls),
     path('api/token/', CustomTokenObtainPairView.as_view(), name='token_obtain_pair'),
     path('api/token/refresh/', SessionTokenRefreshView.as_view(), name='token_refresh'),   # refuses signed-out sessions

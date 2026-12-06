@@ -126,6 +126,25 @@ DATABASES = {
 }
 
 
+def database_from_url(url, persistent=True):
+    """DATABASE_URL → Django settings (dev.py and prod.py).
+
+    Supabase: use its *session pooler* string (Connect → Session pooler, port 5432). The direct
+    connection is IPv6-only and Render connects over IPv4; session mode suits a long-running server
+    (transaction mode, port 6543, would need conn_max_age=0 and no server-side cursors).
+    Connections: Django keeps one per worker thread, so gunicorn's 2 workers × 4 threads open at most
+    8, well inside the pooler's limit. Any non-local database gets SSL; connect_timeout makes a bad
+    connection fail in 10 s (and /health report it) instead of hanging the request.
+    """
+    import dj_database_url
+    from urllib.parse import urlparse
+    local = (urlparse(url).hostname or '') in ('localhost', '127.0.0.1', '::1')
+    db = dj_database_url.parse(url, conn_max_age=60 if persistent else 0, conn_health_checks=persistent,
+                               ssl_require=not local)
+    db.setdefault('OPTIONS', {})['connect_timeout'] = 10
+    return db
+
+
 # Password validation
 # https://docs.djangoproject.com/en/6.0/ref/settings/#auth-password-validators
 

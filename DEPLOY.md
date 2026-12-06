@@ -1,21 +1,38 @@
 # Deploying the backend
 
-**Render** (Singapore) + **Neon** Postgres (Singapore) + **Cloudflare R2** for 3D models *and* photos.
-The frontend stays on Vercel. The PythonAnywhere guide further down is for the old server, until the
-move is finished.
+**Render** (Singapore) + **Supabase** Postgres (Singapore) + **Cloudflare R2** for 3D models *and* photos.
+The frontend stays on Vercel. The PythonAnywhere guide further down is for the old server.
 
-Render's disk is wiped on every deploy, so nothing may live on it: the database is Neon, uploads are
+Render's disk is wiped on every deploy, so nothing may live on it: the database is Supabase, uploads are
 R2, and `REQUIRE_CLOUD_STORAGE=true` makes the server refuse to start if R2 isn't configured.
 
 ## R. Render
 
-### R1. Neon (database)
-1. neon.tech → New project, Postgres 17, region **AWS Asia Pacific (Singapore)**.
-2. Dashboard → **Connect** → turn **Connection pooling off** → copy the connection string
-   (`postgresql://…@ep-….ap-southeast-1.aws.neon.tech/neondb?sslmode=require`). That is `DATABASE_URL`.
-   Use the direct one: Django keeps its own connections open, and the pooled one breaks some queries.
-3. Backups: Neon keeps a restore window (point-in-time restore, "Restore" / branches). The daily task
-   no longer copies the database (it says "Backup: skipped (postgresql…)").
+### R1. Supabase (database)
+Django talks to Supabase as a plain Postgres database: no Supabase client library, and **no Supabase API
+keys anywhere** (not on Render, not on Vercel). The only secret is `DATABASE_URL`.
+
+1. supabase.com → New project, region **Southeast Asia (Singapore)**. Keep the database password.
+2. **Connect** (top bar) → **Direct / Connection string** → Method: **Session pooler** → copy the URI and
+   replace `[YOUR-PASSWORD]` (brackets included) with the database password. That is `DATABASE_URL`:
+   `postgresql://postgres.<project-ref>:<password>@aws-0-ap-southeast-1.pooler.supabase.com:5432/postgres`
+   - Not "Direct connection": IPv6 only, Render can't reach it.
+   - Not "Transaction pooler" (port 6543): Django keeps connections open and uses features transaction
+     mode doesn't support. Settings: `database_from_url()` in `config/settings/base.py` (SSL, 10 s
+     connect timeout, connections kept 60 s; 2 workers × 4 threads = at most 8 connections).
+   - Wrong password? Project Settings → Database → Reset database password. Don't keep guessing:
+     Supabase blocks an address for a while after repeated failures.
+3. Tables come from Django's migrations (`build.sh` runs `migrate` on every deploy), never from edits in the
+   Supabase dashboard. After every `migrate`, Row Level Security is switched on for every table, with no
+   policies (`apps/library/db_security.py`): Supabase's own REST API returns nothing, Django (the tables'
+   owner) is unaffected. Check Supabase → **Advisors → Security Advisor** after each deploy that adds tables.
+4. Vercel preview deployments (optional): on Render add
+   `CORS_ALLOWED_ORIGIN_REGEXES=^https://shimereyslandscaping-[a-z0-9-]+-<team>\.vercel\.app$` (your Vercel
+   team's slug, from any preview URL). The server refuses loose patterns. Previews then use the LIVE data.
+5. Backups: don't count on the free plan's backups (check what Supabase → Database → Backups offers for
+   your plan); take your own before risky changes (Django `dumpdata`, or `pg_dump` with the pooler URL).
+   Free projects **pause after a week without activity**: open the dashboard to restore it.
+6. Tests never touch Supabase: `config/settings/test.py` uses SQLite (or `TEST_DATABASE_URL`).
 
 ### R2. Cloudflare R2: a second bucket for photos
 3D models keep their bucket (section "Cloudflare R2" below). Photos and documents get their own:
@@ -35,8 +52,9 @@ R2, and `REQUIRE_CLOUD_STORAGE=true` makes the server refuse to start if R2 isn'
 ### R3. Render services
 1. render.com → **New → Blueprint** → this repo. `render.yaml` creates one service:
    - `garden-studio-api`: web service, **Free**, Singapore. Every deploy runs `build.sh`: install,
-     `collectstatic`, `migrate` (a failing step stops the deploy); health check `/api/business/`.
-     It sleeps after 15 minutes without visitors; the next request wakes it (about a minute).
+     `collectstatic`, `migrate` (a failing step stops the deploy).
+     Health check: `/health` (200 only when the database answers). It sleeps after 15 minutes without
+     visitors; the next request wakes it (about a minute).
    - No cron job: unpaid online orders expire when someone checks out or opens the orders list, and
      old crew retry keys are cleared as crews use the app. To run the same clean-up by hand (free
      instances have no Render Shell), from your computer with the database's **External** URL:
@@ -48,10 +66,11 @@ R2, and `REQUIRE_CLOUD_STORAGE=true` makes the server refuse to start if R2 isn'
    - **New:** `DATABASE_URL` (R1), `R2_MEDIA_BUCKET` + `R2_MEDIA_PUBLIC_URL` (R2),
      `ALLOWED_HOSTS=garden-studio-api.onrender.com`, `FRONTEND_URL=https://shimereyslandscaping.vercel.app`.
    - `PAYMONGO_WEBHOOK_SECRET`: from the new webhook (step R4.6).
-3. Check: `https://garden-studio-api.onrender.com/api/business/` shows JSON, `/admin/` has its styling.
+3. Check: `https://garden-studio-api.onrender.com/health` shows `"engine": "postgresql"`, `/admin/` has its styling.
 
 ### R4. Moving the data (switch-over day, ~30–60 min, a quiet hour)
-Rehearse it first against an empty Neon branch: same steps, without 5–7.
+Done once on 2026-12-06 (demo data, from the local database: 49 tables matched, 21,285 rows). For a
+future move, rehearse against an empty test database first: same steps, without 5–7.
 1. Old server: `python manage.py backup_db --settings=config.settings.prod`. Download `db.sqlite3` and
    zip + download `media/`. From now on nobody should place orders or upload (quiet hour).
 2. On your computer, export the data from that file:
@@ -59,10 +78,12 @@ Rehearse it first against an empty Neon branch: same steps, without 5–7.
    DATABASE_PATH=path/to/db.sqlite3 python -X utf8 manage.py dumpdata --natural-foreign --natural-primary \
        -e contenttypes -e auth.permission -e sessions -o dump.json --settings=config.settings.dev
    ```
-3. Load it into Neon (the empty tables were made by Render's `migrate`), then compare every table:
+3. Load it into Supabase (the empty tables were made by `migrate`), then compare every table. Over the
+   internet `loaddata` is slow (one round trip per row); a bulk loader (bulk_create per model in one
+   transaction, auto_now switched off, sequences reset afterwards) took 20 s for 20,000 rows:
    ```bash
-   DATABASE_URL=<neon> python manage.py loaddata dump.json --settings=config.settings.dev
-   DATABASE_URL=<neon> python manage.py compare_row_counts path/to/db.sqlite3 --settings=config.settings.dev
+   DATABASE_URL=<supabase session pooler> python manage.py loaddata dump.json --settings=config.settings.dev
+   DATABASE_URL=<supabase session pooler> python manage.py compare_row_counts path/to/db.sqlite3 --settings=config.settings.dev
    ```
    Stop here if it reports any difference.
 4. Files to R2, then old full links → R2. These need the production settings: in that terminal, set

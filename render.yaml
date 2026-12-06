@@ -3,9 +3,9 @@
 # someone checks out or opens the orders list; old crew retry keys are cleared by the middleware), and
 # its backup step is skipped on Postgres anyway. Free plan: the service sleeps after 15 minutes idle.
 # Render → New → Blueprint → pick this repo. Values marked sync: false are asked for once, in the
-# dashboard; they never go into git. The database is a Render Postgres made in the dashboard (Singapore),
-# not part of this Blueprint: its Internal Database URL is DATABASE_URL. (A `databases:` section here
-# would make the Blueprint create a second, empty database.)
+# dashboard; they never go into git. The database is Supabase Postgres (Singapore), not part of this
+# Blueprint: DATABASE_URL is its *session pooler* string (DEPLOY.md → "Supabase"). No `databases:`
+# section: that would make the Blueprint create a Render database nobody uses.
 services:
   - type: web
     name: garden-studio-api
@@ -16,7 +16,7 @@ services:
     buildCommand: bash build.sh
     # 2 processes × 4 threads: slow Gemini / PayMongo calls don't block other requests, within 512 MB
     startCommand: gunicorn config.wsgi:application --workers 2 --threads 4 --timeout 120 --bind 0.0.0.0:$PORT
-    healthCheckPath: /api/business/
+    healthCheckPath: /health          # 200 only when the database answers (config/health.py)
     autoDeploy: true
     envVars:
       - key: PYTHON_VERSION
@@ -35,7 +35,9 @@ services:
         sync: false
       - key: FRONTEND_URL            # https://shimereyslandscaping.vercel.app
         sync: false
-      - key: DATABASE_URL            # Render Postgres → Connect → Internal Database URL (same region)
+      # Optional, add in the dashboard: CORS_ALLOWED_ORIGIN_REGEXES lets Vercel preview deployments call
+      # this API (DEPLOY.md → "Supabase" → step 4). Previews then use the LIVE data.
+      - key: DATABASE_URL            # Supabase → Connect → Direct → Method: Session pooler (port 5432)
         sync: false
       - key: PAYMONGO_SECRET_KEY
         sync: false

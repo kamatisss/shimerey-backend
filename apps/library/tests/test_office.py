@@ -1030,11 +1030,42 @@ class ProductionOriginSettingsTests(APITestCase):
                'FRONTEND_URL': 'https://site.vercel.app/',
                'CORS_ALLOWED_ORIGINS': 'https://site.vercel.app/, https://www.site.app/',
                'DATABASE_PATH': str(Path(tempfile.gettempdir()) / 'origin-check.sqlite3')}
-        for k in ('DATABASE_URL', 'R2_MEDIA_BUCKET', 'REQUIRE_CLOUD_STORAGE'):
-            env.pop(k, None)
+        # Empty, not removed: removed ones would be read again from .env (which may point at Supabase)
+        for k in ('DATABASE_URL', 'R2_MEDIA_BUCKET', 'REQUIRE_CLOUD_STORAGE', 'CORS_ALLOWED_ORIGIN_REGEXES'):
+            env[k] = ''
         code = ('import django; django.setup(); from django.conf import settings as s; '
                 'from django.core.management import call_command; call_command("check"); '
                 'print(s.FRONTEND_URL, s.CORS_ALLOWED_ORIGINS)')
         r = subprocess.run([sys.executable, '-c', code], cwd=base, env=env, capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         self.assertIn("https://site.vercel.app ['https://site.vercel.app', 'https://www.site.app']", r.stdout)
+
+
+class PreviewOriginSettingsTests(APITestCase):
+    """CORS_ALLOWED_ORIGIN_REGEXES: Vercel previews may call the API; loose patterns stop the server."""
+
+    def _prod(self, regexes):
+        import os, subprocess, sys, tempfile
+        from pathlib import Path
+        base = Path(__file__).resolve().parents[3]
+        env = {**os.environ, 'DJANGO_SETTINGS_MODULE': 'config.settings.prod', 'DJANGO_SECRET_KEY': 'x' * 60,
+               'ALLOWED_HOSTS': 'api.example.com', 'FRONTEND_URL': 'https://site.vercel.app',
+               'CORS_ALLOWED_ORIGIN_REGEXES': regexes, 'CORS_ALLOWED_ORIGINS': '',
+               'DATABASE_URL': '', 'R2_MEDIA_BUCKET': '', 'REQUIRE_CLOUD_STORAGE': '',
+               'DATABASE_PATH': str(Path(tempfile.gettempdir()) / 'origin-check.sqlite3')}
+        code = ('import django; django.setup(); from django.conf import settings as s; import re; '
+                'from corsheaders.middleware import CorsMiddleware; m = CorsMiddleware(lambda r: None); '
+                'print([o for o in ("https://site-abc123-team.vercel.app", "https://evil-site.vercel.app", '
+                '"https://site.vercel.app") if m.origin_found_in_white_lists(o, __import__("urllib.parse").parse.urlsplit(o))])')
+        return subprocess.run([sys.executable, '-c', code], cwd=base, env=env, capture_output=True, text=True, timeout=120)
+
+    def test_previews_of_this_project_only(self):
+        r = self._prod(r'^https://site-[a-z0-9-]+-team\.vercel\.app$')
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        self.assertIn("['https://site-abc123-team.vercel.app', 'https://site.vercel.app']", r.stdout)
+
+    def test_loose_patterns_stop_the_server(self):
+        for bad in (r'vercel\.app', r'^https://.*\.vercel\.app$', r'^https://site-[a-z0-9-]+\.vercel\.app'):
+            r = self._prod(bad)
+            self.assertNotEqual(r.returncode, 0, bad)
+            self.assertIn('CORS_ALLOWED_ORIGIN_REGEXES', r.stderr)

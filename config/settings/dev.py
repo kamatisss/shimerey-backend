@@ -11,8 +11,8 @@ ALLOWED_HOSTS = []
 # Set DATABASE_URL (e.g. postgres://postgres@127.0.0.1:54329/garden) to develop or run the tests against
 # Postgres, the database production uses.
 if os.environ.get('DATABASE_URL'):
-    import dj_database_url
-    DATABASES = {'default': dj_database_url.config()}
+    # Not persistent: the dev server restarts often, and every reload would leave pooler connections open
+    DATABASES = {'default': database_from_url(os.environ['DATABASE_URL'], persistent=False)}
 else:
     DATABASES = {
         'default': {

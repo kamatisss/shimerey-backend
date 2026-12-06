@@ -26,3 +26,7 @@ backups/
 # Data exports for the move to Postgres (manage.py dumpdata): customers' personal details
 dump.json
 dump-*.json
+
+# Any local env file (.env.local, .env.production …); only the example is committed
+.env.*
+!.env.example

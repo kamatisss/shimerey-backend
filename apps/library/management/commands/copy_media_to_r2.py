@@ -11,7 +11,7 @@ Move to Render, step "files": copy the old server's media/ folder into Cloudflar
 
 Safe to run again: files already in R2 are skipped, models already marked "r2" are left alone.
 Run it on Render (Shell tab) after the database is loaded, with the media folder uploaded next to it,
-or on your computer with the production settings and DATABASE_URL pointing at Neon.
+or on your computer with the production settings and DATABASE_URL pointing at Supabase (session pooler).
 """
 from pathlib import Path
 
